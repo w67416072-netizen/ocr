@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QSpinBox, QDoubleSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem,
     QTextEdit, QVBoxLayout, QWidget, QInputDialog, QComboBox,
     QListWidget, QListWidgetItem, QSplitter, QMenu, QDialogButtonBox, QColorDialog,
-    QTabWidget, QStyledItemDelegate, QToolButton,
+    QTabWidget, QStyledItemDelegate, QToolButton, QProxyStyle, QStyle,
 )
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -160,6 +160,9 @@ QLineEdit, QDateEdit, QSpinBox, QDoubleSpinBox {{ min-height: 34px; padding: 0 9
 QSpinBox, QDoubleSpinBox {{
     qproperty-buttonSymbols: NoButtons;
 }}
+QComboBox {{
+    combobox-popup: 0;
+}}
 QTableWidget {{ border-radius: 0; gridline-color: #ECEEF1; }}
 QHeaderView::section {{
     background: #F7F8FA; border: 0; border-bottom: 1px solid #E3E5E8;
@@ -215,6 +218,105 @@ def ensure_button_text_minimums(root: QWidget) -> None:
     """Refresh text-safe button dimensions after a layout-scale change."""
     for button in root.findChildren(QPushButton):
         ButtonTextMinimumSizeFilter.apply(button)
+
+
+class ComboBoxDropdownStyle(QProxyStyle):
+    """Disable Fusion's centered combo popup so dropdowns open below by default."""
+
+    def styleHint(self, hint, option=None, widget=None, returnData=None):  # noqa: N802
+        if hint == QStyle.StyleHint.SH_ComboBox_Popup:
+            return 0
+        return super().styleHint(hint, option, widget, returnData)
+
+
+def position_dropdown_popup(
+    anchor: QWidget,
+    popup: QWidget | None,
+    min_width: int | None = None,
+) -> None:
+    """Align a dropdown popup's left edge with its anchor and open below unless space is insufficient."""
+    if popup is None or popup is anchor.window():
+        return
+    if min_width is not None and popup.width() < min_width:
+        popup.resize(min_width, popup.height())
+
+    below_left = anchor.mapToGlobal(QPoint(0, anchor.height()))
+    above_left = anchor.mapToGlobal(QPoint(0, 0))
+    popup_width = popup.width() if popup.width() > 0 else popup.sizeHint().width()
+    popup_height = popup.height() if popup.height() > 0 else popup.sizeHint().height()
+
+    x = below_left.x()
+    y = below_left.y()
+
+    anchor_center = anchor.mapToGlobal(anchor.rect().center())
+    screen = (
+        QApplication.screenAt(anchor_center)
+        or anchor.screen()
+        or QApplication.primaryScreen()
+    )
+    if screen is not None:
+        available = screen.availableGeometry()
+        avail_left = available.x()
+        avail_right = available.x() + available.width()
+        avail_top = available.y()
+        avail_bottom = available.y() + available.height()
+
+        space_below = avail_bottom - below_left.y()
+        space_above = above_left.y() - avail_top
+
+        if space_below >= popup_height:
+            y = below_left.y()
+        elif space_above >= popup_height or space_above > space_below:
+            y = max(avail_top, above_left.y() - popup_height)
+        else:
+            y = below_left.y()
+
+        if x + popup_width > avail_right:
+            x = max(avail_left, avail_right - popup_width)
+        if x < avail_left:
+            x = avail_left
+
+    popup.move(x, y)
+
+
+class ComboBoxPopupAlignmentFilter(QObject):
+    """Keep every combo-box and date-edit popup aligned to its anchor's left edge."""
+
+    @staticmethod
+    def _reposition_if_visible(
+        anchor: QWidget, popup: QWidget, min_width: int | None = None
+    ) -> None:
+        try:
+            if anchor.isVisible() and popup.isVisible():
+                position_dropdown_popup(anchor, popup, min_width=min_width)
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, watched: QObject, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Show and isinstance(watched, QWidget):
+            parent = watched.parent()
+            if isinstance(parent, QComboBox):
+                view = parent.view()
+                if view is not None and view.window() is watched:
+                    min_width = parent.width()
+                    position_dropdown_popup(parent, watched, min_width=min_width)
+                    QTimer.singleShot(
+                        0,
+                        lambda combo=parent, popup=watched, width=min_width: (
+                            self._reposition_if_visible(combo, popup, width)
+                        ),
+                    )
+            elif isinstance(parent, QDateEdit) and bool(
+                watched.windowFlags() & Qt.WindowType.Popup
+            ):
+                position_dropdown_popup(parent, watched)
+                QTimer.singleShot(
+                    0,
+                    lambda editor=parent, popup=watched: (
+                        self._reposition_if_visible(editor, popup)
+                    ),
+                )
+        return super().eventFilter(watched, event)
 
 
 def add_shadow(widget: QWidget, blur: int = 14, opacity: int = 14) -> None:
@@ -2091,8 +2193,7 @@ class DownwardComboBox(QComboBox):
 
     def _position_popup_below(self) -> None:
         popup = self.view().window()
-        popup.move(self.mapToGlobal(QPoint(0, self.height())))
-        popup.resize(max(self.width(), popup.width()), popup.height())
+        position_dropdown_popup(self, popup, min_width=self.width())
         self.view().scrollToTop()
 
 
@@ -2152,7 +2253,7 @@ class GroupCellButton(QComboBox):
         if popup.layout() is not None:
             popup.layout().activate()
         popup.adjustSize()
-        popup.move(self.mapToGlobal(QPoint(0, self.height())))
+        position_dropdown_popup(self, popup, min_width=self.width())
         current = self.model().index(self.currentIndex(), 0)
         self.view().setCurrentIndex(current)
         selection = self.view().selectionModel()
@@ -2885,10 +2986,15 @@ class OCRPage(QWidget):
         down.clicked.connect(lambda: self.move_row(1))
         merge = QPushButton("合并")
         merge.clicked.connect(self.merge_rows)
-        split_a = QPushButton("拆分A组")
-        split_a.clicked.connect(self.split_group_a)
-        cleanup = QPushButton("整理")
-        cleanup.clicked.connect(self.batch_cleanup)
+        organize = QToolButton()
+        organize.setText("规整")
+        organize.setToolTip("执行规则整理并拆分 A 组；点击右侧箭头可单独执行")
+        organize.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        organize_menu = QMenu(self)
+        organize_menu.addAction("仅整理（替换/空格/清理）", self.batch_cleanup)
+        organize_menu.addAction("仅拆分 A 组", self.split_group_a)
+        organize.setMenu(organize_menu)
+        organize.clicked.connect(self.organize_rows)
         classifier_history = QPushButton("历史")
         classifier_history.clicked.connect(self.show_classifier_history)
         toolbar.addWidget(undo)
@@ -2897,8 +3003,7 @@ class OCRPage(QWidget):
         toolbar.addWidget(up)
         toolbar.addWidget(down)
         toolbar.addWidget(merge)
-        toolbar.addWidget(split_a)
-        toolbar.addWidget(cleanup)
+        toolbar.addWidget(organize)
         toolbar.addWidget(classifier_history)
         toolbar.addStretch()
         toolbar.addWidget(verify)
@@ -5830,12 +5935,10 @@ class OCRPage(QWidget):
         self._show_top_notice("success", message, undo_available=True)
         self.statusChanged.emit("done", f"{category} · {len(selected)} 条 · 分类 {display_text}")
 
-    def split_group_a(self) -> None:
+    def _run_split_group_a(self) -> int:
         targets = sum(row.get("group") == "A" and len(str(row.get("label", ""))) > 2 for row in self.rows)
         if not targets:
-            self._show_top_notice("info", "拆分A组：没有需要拆分的 A 组项目", 2400)
-            return
-        self._snapshot(redraw_plot=False)
+            return 0
         output: list[dict[str, Any]] = []
         for row in self.rows:
             label = str(row.get("label", ""))
@@ -5851,15 +5954,9 @@ class OCRPage(QWidget):
             else:
                 output.append(row)
         self.rows = output
-        self._refresh_table_after_row_change()
-        message = f"拆分完成：已拆分 {targets} 个 A 组项目"
-        self.statusChanged.emit("done", message)
-        self._show_top_notice("success", message, 2800)
+        return targets
 
-    def batch_cleanup(self) -> None:
-        if not self.rows:
-            return
-        self._snapshot(redraw_plot=False)
+    def _run_batch_cleanup(self) -> tuple[int, int, set[int]]:
         filters = [str(value) for value in (self.repository.get("filter_rules", []) or []) if str(value)]
         replacements = self.repository.get("replace_rules", []) or []
         presets = self.repository.get("space_presets", {}) or {}
@@ -5904,8 +6001,38 @@ class OCRPage(QWidget):
                 str(row.get("category", "")), str(row.get("category_key", ""))
             ):
                 changed_row_ids.add(id(row))
+        return changed, removed, changed_row_ids
+
+    def split_group_a(self) -> None:
+        targets = sum(row.get("group") == "A" and len(str(row.get("label", ""))) > 2 for row in self.rows)
+        if not targets:
+            self._show_top_notice("info", "拆分A组：没有需要拆分的 A 组项目", 2400)
+            return
+        self._snapshot(redraw_plot=False)
+        self._run_split_group_a()
+        self._refresh_table_after_row_change()
+        message = f"拆分完成：已拆分 {targets} 个 A 组项目"
+        self.statusChanged.emit("done", message)
+        self._show_top_notice("success", message, 2800)
+
+    def batch_cleanup(self) -> None:
+        if not self.rows:
+            return
+        self._snapshot(redraw_plot=False)
+        changed, removed, changed_row_ids = self._run_batch_cleanup()
         self._refresh_table_after_row_change(changed_row_ids)
         message = f"批量整理完成：已修改 {changed} 条，移除空白项 {removed} 条"
+        self.statusChanged.emit("done", message)
+        self._show_top_notice("success", message, 3200)
+
+    def organize_rows(self) -> None:
+        if not self.rows:
+            return
+        self._snapshot(redraw_plot=False)
+        changed, removed, changed_row_ids = self._run_batch_cleanup()
+        split_targets = self._run_split_group_a()
+        self._refresh_table_after_row_change(None if split_targets else changed_row_ids)
+        message = f"规整完成：整理修改 {changed} 条、移除空白 {removed} 条，拆分 {split_targets} 个 A 组"
         self.statusChanged.emit("done", message)
         self._show_top_notice("success", message, 3200)
 
@@ -9214,11 +9341,13 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("OCR")
     app.setWindowIcon(app_icon())
-    app.setStyle("Fusion")
+    app.setStyle(ComboBoxDropdownStyle("Fusion"))
     app.setStyleSheet(STYLE)
     # Applies to the main window and to dialogs created later in the session.
     app.button_text_minimum_size_filter = ButtonTextMinimumSizeFilter(app)
     app.installEventFilter(app.button_text_minimum_size_filter)
+    app.combobox_popup_alignment_filter = ComboBoxPopupAlignmentFilter(app)
+    app.installEventFilter(app.combobox_popup_alignment_filter)
     window = MainWindow()
     ensure_button_text_minimums(window)
     center_main_window(window)
