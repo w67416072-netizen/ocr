@@ -27,13 +27,13 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 from PySide6.QtCore import (
-    Qt, Signal, QSize, QThreadPool, QUrl, QRect, QPoint, QTimer, QDate, QItemSelectionModel,
+    Qt, Signal, QSize, QThreadPool, QUrl, QRect, QRectF, QPoint, QPointF, QTimer, QDate, QItemSelectionModel,
     QPropertyAnimation, QEvent, QObject,
 )
 from PySide6.QtGui import (
-    QBrush, QColor, QDesktopServices, QFont, QPainter, QPen, QPixmap, QIcon, QImageReader,
-    QTextCharFormat,
-    QKeySequence, QShortcut, QTextCursor, QTextTable, QCursor,
+    QBrush, QColor, QDesktopServices, QFont, QLinearGradient, QPainter, QPainterPath,
+    QPen, QPixmap, QPolygonF, QIcon, QImageReader, QTextCharFormat,
+    QKeySequence, QShortcut, QTextCursor, QTextLength, QTextTable, QCursor,
 )
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QDialog, QFileDialog, QFormLayout, QFrame,
@@ -2492,6 +2492,122 @@ class ClassifierHistoryDialog(QDialog):
         show_bottom_right_toast(self, "清空完成", "分类表历史记录已全部清空")
 
 
+class ResizableTableTextEdit(QTextEdit):
+    """QTextEdit allowing direct mouse-drag resizing of 5-column grouped tables."""
+
+    columnWidthsChanged = Signal(list)
+    DEFAULT_COL_WIDTHS = [10.0, 15.0, 25.0, 25.0, 25.0]
+    MIN_COL_PCT = 5.0
+    HIT_MARGIN = 6.0
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._col_widths: list[float] = list(self.DEFAULT_COL_WIDTHS)
+        self._drag_col: int = -1
+        self._drag_start_x: float = 0.0
+        self._drag_start_widths: list[float] = []
+        self._drag_table_width: float = 0.0
+        self.viewport().setMouseTracking(True)
+
+    def set_column_widths(self, widths: list[float]) -> None:
+        if len(widths) == len(self.DEFAULT_COL_WIDTHS) and all(w > 0 for w in widths):
+            total = sum(widths)
+            self._col_widths = [round(w * 100.0 / total, 1) for w in widths]
+            self._col_widths[-1] = round(100.0 - sum(self._col_widths[:-1]), 1)
+
+    def _find_table(self) -> QTextTable | None:
+        for frame in self.document().rootFrame().childFrames():
+            if isinstance(frame, QTextTable) and frame.columns() == len(self._col_widths):
+                return frame
+        return None
+
+    def apply_table_widths(self) -> None:
+        table = self._find_table()
+        if table is None:
+            return
+        constraints = [
+            QTextLength(QTextLength.Type.PercentageLength, pct)
+            for pct in self._col_widths
+        ]
+        fmt = table.format()
+        fmt.setWidth(QTextLength(QTextLength.Type.PercentageLength, 100.0))
+        fmt.setColumnWidthConstraints(constraints)
+        table.setFormat(fmt)
+
+    def _table_viewport_rect(self, table: QTextTable) -> QRectF:
+        rect = self.document().documentLayout().frameBoundingRect(table)
+        dx = float(self.horizontalScrollBar().value())
+        dy = float(self.verticalScrollBar().value())
+        return rect.translated(-dx, -dy)
+
+    def _hit_border(self, pos: QPointF) -> tuple[int, float]:
+        table = self._find_table()
+        if table is None:
+            return -1, 0.0
+        rect = self._table_viewport_rect(table)
+        if rect.width() <= 0 or not (rect.top() - 4.0 <= pos.y() <= rect.bottom() + 4.0):
+            return -1, 0.0
+        cumulative = 0.0
+        for index in range(len(self._col_widths) - 1):
+            cumulative += self._col_widths[index]
+            border_x = rect.left() + rect.width() * (cumulative / 100.0)
+            if abs(pos.x() - border_x) <= self.HIT_MARGIN:
+                return index, rect.width()
+        return -1, 0.0
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            col, table_width = self._hit_border(pos)
+            if col >= 0 and table_width > 0:
+                self._drag_col = col
+                self._drag_start_x = pos.x()
+                self._drag_start_widths = list(self._col_widths)
+                self._drag_table_width = table_width
+                self.viewport().setCursor(Qt.CursorShape.SplitHCursor)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        pos = event.position()
+        if self._drag_col >= 0 and self._drag_table_width > 0:
+            delta_pct = (pos.x() - self._drag_start_x) / self._drag_table_width * 100.0
+            i = self._drag_col
+            pair_sum = self._drag_start_widths[i] + self._drag_start_widths[i + 1]
+            new_left = max(
+                self.MIN_COL_PCT,
+                min(pair_sum - self.MIN_COL_PCT, self._drag_start_widths[i] + delta_pct),
+            )
+            new_left = round(new_left, 1)
+            new_right = round(pair_sum - new_left, 1)
+            updated = list(self._drag_start_widths)
+            updated[i] = new_left
+            updated[i + 1] = new_right
+            if updated != self._col_widths:
+                self._col_widths = updated
+                self.apply_table_widths()
+            event.accept()
+            return
+        col, _width = self._hit_border(pos)
+        self.viewport().setCursor(
+            Qt.CursorShape.SplitHCursor if col >= 0 else Qt.CursorShape.IBeamCursor
+        )
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._drag_col >= 0 and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_col = -1
+            col, _width = self._hit_border(event.position())
+            self.viewport().setCursor(
+                Qt.CursorShape.SplitHCursor if col >= 0 else Qt.CursorShape.IBeamCursor
+            )
+            self.columnWidthsChanged.emit(list(self._col_widths))
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class OCRPage(QWidget):
     # Keep table-column meanings explicit: the display order intentionally
     # starts with category, ahead of the recognised text.
@@ -3547,9 +3663,12 @@ class OCRPage(QWidget):
         layout.addLayout(first_row)
 
         font_config = self.repository.get("font_config", {}) or {}
-        editor = QTextEdit()
+        editor = ResizableTableTextEdit()
+        editor.set_column_widths(self._grouped_report_col_widths())
+        editor.columnWidthsChanged.connect(self._save_grouped_report_col_widths)
         editor.setPlaceholderText("识别完成后将在这里生成报告")
         editor.setUndoRedoEnabled(True)
+        editor.document().setDocumentMargin(4)
         editor.setFont(QFont(
             "Microsoft YaHei UI",
             int(font_config.get("font_size", 11) or 11),
@@ -4605,7 +4724,8 @@ class OCRPage(QWidget):
     def _update_report(self) -> None:
         report_format = str(self.repository.get("report_format", "legacy"))
         if report_format == "grouped":
-            self.report.setHtml(self._grouped_report_html(self._grouped_report_text()))
+            self.report.setHtml(self._grouped_report_html(self._grouped_report_text(), self._grouped_report_col_widths()))
+            self._fit_grouped_report_table()
             return
         separator = "----\n" if self.repository.get("report_separator", "line") == "line" else "\n"
         sections: list[tuple[str, list[dict[str, Any]]]] = []
@@ -4724,7 +4844,7 @@ class OCRPage(QWidget):
         return self.report.toPlainText()
 
     @classmethod
-    def _grouped_report_html(cls, markdown: str) -> str:
+    def _grouped_report_html(cls, markdown: str, col_widths: list[float] | None = None) -> str:
         """Render the Markdown source as a fixed five-column editable table."""
         rows: list[list[str]] = []
         for raw_line in str(markdown).splitlines():
@@ -4756,17 +4876,23 @@ class OCRPage(QWidget):
                     )
         if current_record is not None:
             records.append(current_record)
+        widths = (
+            col_widths
+            if col_widths and len(col_widths) == 5
+            else ResizableTableTextEdit.DEFAULT_COL_WIDTHS
+        )
+        col_width_attrs = tuple(f"{w:g}%" for w in widths)
         output = [
-            '<table border="0" cellspacing="0" cellpadding="4" '
+            '<table width="100%" border="0" cellspacing="0" cellpadding="6" '
             'style="border-collapse:collapse; width:100%; border:2px solid #69727D;">'
         ]
         header = rows[0]
         output.append("<tr>" + "".join(
-            '<th align="center" valign="middle" style="text-align:center; '
+            f'<th width="{col_width_attrs[index]}" align="center" valign="middle" style="text-align:center; '
             'vertical-align:middle; border-top:1px solid #69727D; '
             'border-right:1px solid #69727D; border-bottom:2px solid #4F5965; '
             'border-left:1px solid #69727D;">' + html_escape(value) + "</th>"
-            for value in header
+            for index, value in enumerate(header)
         ) + "</tr>")
         for values in records:
             cells_html: list[str] = []
@@ -4793,6 +4919,33 @@ class OCRPage(QWidget):
             output.append("<tr>" + "".join(cells_html) + "</tr>")
         output.append("</table>")
         return "".join(output)
+
+    def _grouped_report_col_widths(self) -> list[float]:
+        saved = self.repository.get("grouped_report_col_widths", None)
+        if isinstance(saved, list) and len(saved) == 5:
+            try:
+                values = [float(v) for v in saved]
+                if all(v >= ResizableTableTextEdit.MIN_COL_PCT for v in values):
+                    total = sum(values)
+                    if total > 0:
+                        normalized = [round(v * 100.0 / total, 1) for v in values]
+                        normalized[-1] = round(100.0 - sum(normalized[:-1]), 1)
+                        return normalized
+            except (TypeError, ValueError):
+                pass
+        return list(ResizableTableTextEdit.DEFAULT_COL_WIDTHS)
+
+    def _save_grouped_report_col_widths(self, widths: list[float]) -> None:
+        if len(widths) == 5 and all(v > 0 for v in widths):
+            saved = [round(float(v), 1) for v in widths]
+            self.repository.set("grouped_report_col_widths", saved)
+
+    def _fit_grouped_report_table(self) -> None:
+        """Stretch the grouped report QTextTable to fill the full report editor width."""
+        widths = self._grouped_report_col_widths()
+        if isinstance(self.report, ResizableTableTextEdit):
+            self.report.set_column_widths(widths)
+            self.report.apply_table_widths()
 
     @staticmethod
     def _markdown_escape_cell(value: Any) -> str:
@@ -4935,7 +5088,8 @@ class OCRPage(QWidget):
 
     def _replace_report_text(self, text: str) -> None:
         if str(self.repository.get("report_format", "legacy")) == "grouped":
-            self.report.setHtml(self._grouped_report_html(text))
+            self.report.setHtml(self._grouped_report_html(text, self._grouped_report_col_widths()))
+            self._fit_grouped_report_table()
             return
         cursor = self.report.textCursor()
         cursor.beginEditBlock()
@@ -6628,12 +6782,186 @@ class HomeMonthlyChart(FigureCanvasQTAgg):
         self.draw_idle()
 
 
+def _home_stat_pixmap(kind: str, color: str, size: int = 22) -> QPixmap:
+    """Draw crisp HiDPI vector icons for the home dashboard summary cards."""
+    dpr = 2
+    pixmap = QPixmap(size * dpr, size * dpr)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    pixmap.setDevicePixelRatio(float(dpr))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    scale = size / 24.0
+    painter.scale(scale, scale)
+
+    accent = QColor(color)
+    if kind == "calendar":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(accent)
+        painter.drawRoundedRect(QRectF(3.0, 5.2, 18.0, 15.8), 3.0, 3.0)
+        painter.drawRoundedRect(QRectF(7.0, 2.4, 2.2, 4.2), 1.1, 1.1)
+        painter.drawRoundedRect(QRectF(14.8, 2.4, 2.2, 4.2), 1.1, 1.1)
+        painter.setPen(QPen(QColor("#FFFFFF"), 1.3))
+        painter.drawLine(QPointF(5.0, 10.2), QPointF(19.0, 10.2))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#FFFFFF"))
+        for cy in (12.8, 16.4):
+            for cx in (6.8, 11.1, 15.4):
+                painter.drawRoundedRect(QRectF(cx, cy, 1.9, 1.9), 0.5, 0.5)
+    elif kind == "api":
+        pin_pen = QPen(accent, 1.7)
+        pin_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pin_pen)
+        for pos in (8.8, 12.0, 15.2):
+            painter.drawLine(QPointF(pos, 3.2), QPointF(pos, 6.2))
+            painter.drawLine(QPointF(pos, 17.8), QPointF(pos, 20.8))
+            painter.drawLine(QPointF(3.2, pos), QPointF(6.2, pos))
+            painter.drawLine(QPointF(17.8, pos), QPointF(20.8, pos))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(accent)
+        painter.drawRoundedRect(QRectF(6.4, 6.4, 11.2, 11.2), 2.2, 2.2)
+        inner_pen = QPen(QColor("#FFFFFF"), 1.5)
+        inner_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(inner_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(9.6, 9.6, 4.8, 4.8), 0.9, 0.9)
+    elif kind == "cache":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(accent)
+        painter.drawEllipse(QRectF(5.0, 5.6, 14.0, 4.0))
+        for edge_y in (9.2, 13.6):
+            band = QPainterPath()
+            band.moveTo(5.0, edge_y)
+            band.lineTo(5.0, edge_y + 2.8)
+            band.arcTo(QRectF(5.0, edge_y + 0.8, 14.0, 4.0), 180.0, 180.0)
+            band.lineTo(19.0, edge_y)
+            band.arcTo(QRectF(5.0, edge_y - 2.0, 14.0, 4.0), 0.0, -180.0)
+            band.closeSubpath()
+            painter.drawPath(band)
+    elif kind == "quota":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(accent)
+        diamond = QPolygonF([
+            QPointF(12.0, 4.0),
+            QPointF(19.6, 8.4),
+            QPointF(12.0, 12.8),
+            QPointF(4.4, 8.4),
+        ])
+        painter.drawPolygon(diamond)
+        layer_pen = QPen(accent, 2.0)
+        layer_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        layer_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(layer_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for dy in (12.4, 16.0):
+            chevron = QPainterPath()
+            chevron.moveTo(5.2, dy)
+            chevron.lineTo(12.0, dy + 3.9)
+            chevron.lineTo(18.8, dy)
+            painter.drawPath(chevron)
+
+    painter.end()
+    return pixmap
+
+
+class _HomeCardHeader(QWidget):
+    """Top gradient banner with left accent bar and subtle wave decoration."""
+
+    def __init__(
+        self,
+        title: str,
+        accent_color: str,
+        gradient_start: str,
+        gradient_end: str,
+        wave_color: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.accent_color = QColor(accent_color)
+        self.gradient_start = QColor(gradient_start)
+        self.gradient_end = QColor(gradient_end)
+        self.wave_color = QColor(wave_color)
+        self.setFixedHeight(48)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(18, 0, 16, 0)
+        layout.setSpacing(10)
+
+        icon_label = QLabel()
+        icon_label.setPixmap(_home_stat_pixmap("calendar", accent_color, 20))
+        icon_label.setFixedSize(22, 22)
+        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_label.setStyleSheet("background:transparent;border:0;")
+        layout.addWidget(icon_label)
+
+        title_label = QLabel(title)
+        title_label.setStyleSheet(
+            "font-size:15px;font-weight:700;color:#101828;background:transparent;border:0;"
+        )
+        layout.addWidget(title_label)
+        layout.addStretch()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 0 or h <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        r = 13.0
+        clip_path = QPainterPath()
+        clip_path.moveTo(0.0, h)
+        clip_path.lineTo(0.0, r)
+        clip_path.quadTo(0.0, 0.0, r, 0.0)
+        clip_path.lineTo(w - r, 0.0)
+        clip_path.quadTo(w, 0.0, w, r)
+        clip_path.lineTo(w, h)
+        clip_path.closeSubpath()
+        painter.setClipPath(clip_path)
+
+        gradient = QLinearGradient(0.0, 0.0, w, 0.0)
+        gradient.setColorAt(0.0, self.gradient_start)
+        gradient.setColorAt(1.0, self.gradient_end)
+        painter.fillRect(QRectF(0.0, 0.0, w, h), gradient)
+
+        wave_primary = QColor(self.wave_color)
+        wave_primary.setAlpha(68)
+        wave_path_1 = QPainterPath()
+        wave_path_1.moveTo(w * 0.42, h)
+        wave_path_1.cubicTo(w * 0.56, h * 0.15, w * 0.72, h * 0.10, w * 0.84, h * 0.55)
+        wave_path_1.cubicTo(w * 0.91, h * 0.80, w * 0.96, h * 0.40, w, h * 0.30)
+        wave_path_1.lineTo(w, h)
+        wave_path_1.closeSubpath()
+        painter.fillPath(wave_path_1, wave_primary)
+
+        wave_secondary = QColor(self.wave_color)
+        wave_secondary.setAlpha(42)
+        wave_path_2 = QPainterPath()
+        wave_path_2.moveTo(w * 0.56, h)
+        wave_path_2.cubicTo(w * 0.68, h * 0.45, w * 0.82, h * 0.08, w, h * 0.42)
+        wave_path_2.lineTo(w, h)
+        wave_path_2.closeSubpath()
+        painter.fillPath(wave_path_2, wave_secondary)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self.accent_color)
+        painter.drawRoundedRect(QRectF(0.0, 9.0, 4.0, h - 18.0), 2.0, 2.0)
+
+        border_color = QColor(self.wave_color)
+        border_color.setAlpha(95)
+        painter.setPen(QPen(border_color, 1.0))
+        painter.drawLine(QPointF(0.0, h - 0.5), QPointF(w, h - 0.5))
+        painter.end()
+
+
 class HomePage(QWidget):
     def __init__(self, repository: Repository) -> None:
         super().__init__()
         self.repository = repository
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 24, 28, 28)
+        layout.setContentsMargins(28, 22, 28, 24)
+        layout.setSpacing(10)
         title_row = QHBoxLayout()
         title = QLabel("OCR 使用概览")
         title.setStyleSheet("font-size:26px;font-weight:700;")
@@ -6644,47 +6972,37 @@ class HomePage(QWidget):
         layout.addLayout(title_row)
         layout.addWidget(muted_label("接口调用不包含缓存复用；缓存复用按高精度与通用分别统计。"))
 
-        cards = QGridLayout()
-        cards.setHorizontalSpacing(10)
-        cards.setVerticalSpacing(10)
         self.stat_values: dict[str, QLabel] = {}
-        definitions = [
-            ("today_accurate", "今日高精度调用"),
-            ("today_general", "今日通用调用"),
-            ("today_accurate_cache", "今日高精度缓存"),
-            ("today_general_cache", "今日通用缓存"),
-            ("month_accurate", "本月高精度调用"),
-            ("month_general", "本月通用调用"),
-            ("month_accurate_cache", "本月高精度缓存"),
-            ("month_general_cache", "本月通用缓存"),
-            ("remaining_accurate", "今日高精度剩余"),
-            ("remaining_general", "今日通用剩余"),
-        ]
-        for column in range(5):
-            cards.setColumnStretch(column, 1)
-        for index, (key, heading) in enumerate(definitions):
-            frame = QFrame()
-            frame.setStyleSheet(
-                "QFrame { background:#FFFFFF; border:1px solid #E5E7EB; "
-                "border-radius:12px; }"
-            )
-            frame.setMinimumHeight(68)
-            frame.setMaximumHeight(76)
-            add_shadow(frame, blur=18, opacity=16)
-            box = QVBoxLayout(frame)
-            box.setContentsMargins(12, 7, 12, 7)
-            box.setSpacing(2)
-            heading_label = QLabel(heading)
-            heading_label.setStyleSheet("color:#667085;font-size:12px;border:0;")
-            value = QLabel("0")
-            value.setStyleSheet(
-                "font-size:24px;font-weight:700;color:#101828;border:0;"
-            )
-            box.addWidget(heading_label)
-            box.addWidget(value)
-            self.stat_values[key] = value
-            cards.addWidget(frame, index // 5, index % 5)
-        layout.addLayout(cards)
+        cards_row = QHBoxLayout()
+        cards_row.setContentsMargins(0, 4, 0, 4)
+        cards_row.setSpacing(16)
+
+        today_card = self._build_summary_card(
+            title="今日使用情况",
+            accent_color="#1668DC",
+            gradient_start="#F4F8FF",
+            gradient_end="#E8F1FF",
+            wave_color="#B6D3FF",
+            groups=[
+                ("api", "#E3EEFF", "#1668DC", "接口调用", "today_accurate", "today_general"),
+                ("cache", "#DCFCE7", "#16A269", "缓存复用", "today_accurate_cache", "today_general_cache"),
+                ("quota", "#EDE9FE", "#7C3AED", "剩余额度", "remaining_accurate", "remaining_general"),
+            ],
+        )
+        month_card = self._build_summary_card(
+            title="本月使用情况",
+            accent_color="#6D28D9",
+            gradient_start="#F7F5FF",
+            gradient_end="#EDE8FF",
+            wave_color="#CBBDFC",
+            groups=[
+                ("api", "#E3EEFF", "#1668DC", "接口调用", "month_accurate", "month_general"),
+                ("cache", "#DCFCE7", "#16A269", "缓存复用", "month_accurate_cache", "month_general_cache"),
+            ],
+        )
+        cards_row.addWidget(today_card, 3)
+        cards_row.addWidget(month_card, 2)
+        layout.addLayout(cards_row)
 
         chart_card = card()
         chart_layout = QVBoxLayout(chart_card)
@@ -6697,6 +7015,112 @@ class HomePage(QWidget):
         chart_layout.addWidget(self.monthly_chart, 1)
         layout.addWidget(chart_card, 1)
         self.refresh()
+
+    def _build_summary_card(
+        self,
+        title: str,
+        accent_color: str,
+        gradient_start: str,
+        gradient_end: str,
+        wave_color: str,
+        groups: list[tuple[str, str, str, str, str, str]],
+    ) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("homeSummaryCard")
+        frame.setStyleSheet(
+            "QFrame#homeSummaryCard { background:#FFFFFF; border:1px solid #E5EAF2; "
+            "border-radius:14px; }"
+        )
+        add_shadow(frame, blur=20, opacity=18)
+
+        card_layout = QVBoxLayout(frame)
+        card_layout.setContentsMargins(1, 1, 1, 1)
+        card_layout.setSpacing(0)
+
+        header = _HomeCardHeader(
+            title=title,
+            accent_color=accent_color,
+            gradient_start=gradient_start,
+            gradient_end=gradient_end,
+            wave_color=wave_color,
+        )
+        card_layout.addWidget(header)
+
+        body = QWidget()
+        body.setStyleSheet("background:transparent;border:0;")
+        body_layout = QHBoxLayout(body)
+        body_layout.setContentsMargins(8, 16, 8, 18)
+        body_layout.setSpacing(0)
+
+        for index, (icon_kind, badge_bg, icon_color, group_title, left_key, right_key) in enumerate(groups):
+            if index > 0:
+                divider_wrap = QWidget()
+                divider_wrap.setFixedWidth(1)
+                divider_wrap.setStyleSheet("background:transparent;border:0;")
+                divider_layout = QVBoxLayout(divider_wrap)
+                divider_layout.setContentsMargins(0, 6, 0, 6)
+                divider = QFrame()
+                divider.setFixedWidth(1)
+                divider.setStyleSheet("background:#E8EDF4;border:0;")
+                divider_layout.addWidget(divider)
+                body_layout.addWidget(divider_wrap)
+
+            group_widget = QWidget()
+            group_widget.setStyleSheet("background:transparent;border:0;")
+            group_layout = QVBoxLayout(group_widget)
+            group_layout.setContentsMargins(6, 0, 6, 0)
+            group_layout.setSpacing(6)
+
+            badge = QLabel()
+            badge.setFixedSize(44, 44)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setPixmap(_home_stat_pixmap(icon_kind, icon_color, 22))
+            badge.setStyleSheet(f"background:{badge_bg};border-radius:22px;border:0;")
+            group_layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignHCenter)
+
+            heading = QLabel(group_title)
+            heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            heading.setStyleSheet(
+                "color:#1F2937;font-size:13px;font-weight:700;background:transparent;border:0;"
+            )
+            group_layout.addWidget(heading)
+            group_layout.addSpacing(6)
+
+            sub_row = QHBoxLayout()
+            sub_row.setContentsMargins(0, 0, 0, 0)
+            sub_row.setSpacing(0)
+            for sub_index, (sub_title, key) in enumerate((("高精度", left_key), ("通用", right_key))):
+                if sub_index > 0:
+                    inner_divider = QFrame()
+                    inner_divider.setFixedSize(1, 36)
+                    inner_divider.setStyleSheet("background:#EEF1F6;border:0;")
+                    sub_row.addWidget(inner_divider, 0, Qt.AlignmentFlag.AlignVCenter)
+
+                sub_col = QVBoxLayout()
+                sub_col.setContentsMargins(4, 0, 4, 0)
+                sub_col.setSpacing(4)
+                sub_label = QLabel(sub_title)
+                sub_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                sub_label.setStyleSheet(
+                    "color:#6B7280;font-size:11px;background:transparent;border:0;"
+                )
+                value_label = QLabel("0")
+                value_label.setTextFormat(Qt.TextFormat.RichText)
+                value_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                value_label.setMinimumHeight(32)
+                value_label.setStyleSheet(
+                    "color:#1664D8;font-size:24px;font-weight:700;background:transparent;border:0;"
+                )
+                sub_col.addWidget(sub_label)
+                sub_col.addWidget(value_label)
+                self.stat_values[key] = value_label
+                sub_row.addLayout(sub_col, 1)
+
+            group_layout.addLayout(sub_row)
+            body_layout.addWidget(group_widget, 1)
+
+        card_layout.addWidget(body)
+        return frame
 
     def refresh(self) -> None:
         self.repository.reload()
@@ -6736,15 +7160,21 @@ class HomePage(QWidget):
             "month_accurate_cache": month_accurate_cache,
             "month_general_cache": month_general_cache,
         }
+        for key, value in values.items():
+            self.stat_values[key].setText(str(value))
         for mode, key in (("accurate", "remaining_accurate"), ("general", "remaining_general")):
             config = self.repository.daily_ocr_limit_config(mode)
             if not config.get("enabled", False):
-                values[key] = "不限额"
+                self.stat_values[key].setText(
+                    '<span style="font-size:15px;font-weight:700;color:#475467;">不限额</span>'
+                )
             else:
                 _allowed, used, max_count = self.repository.daily_ocr_limit_status(mode)
-                values[key] = f"{max(0, max_count - used)} 次"
-        for key, value in values.items():
-            self.stat_values[key].setText(str(value))
+                remaining = max(0, max_count - used)
+                self.stat_values[key].setText(
+                    f'<span style="font-size:24px;font-weight:700;color:#1664D8;">{remaining}</span>'
+                    '<span style="font-size:12px;font-weight:700;color:#1F2937;"> 次</span>'
+                )
         self.monthly_chart.render(stats, month)
 
 
