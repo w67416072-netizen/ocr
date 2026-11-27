@@ -3024,6 +3024,7 @@ class OCRPage(QWidget):
         for column in (self.Y_COLUMN, self.X_COLUMN, self.HEIGHT_COLUMN):
             table.setColumnHidden(column, True)
         initial_size = int(font_config.get("font_size", 11) or 11)
+        self._applied_font_size = initial_size
         table.setProperty("classifierFontSize", initial_size)
         table.setFont(QFont("Microsoft YaHei UI", initial_size, QFont.Weight.Bold))
         table.setStyleSheet(self._classifier_table_font_style(initial_size))
@@ -3698,7 +3699,9 @@ class OCRPage(QWidget):
         self._refresh_key_states()
         self._sync_report_controls(regenerate_on_change=True)
         font_config = self.repository.get("font_config", {}) or {}
-        self._apply_shared_font_size(int(font_config.get("font_size", 11) or 11))
+        self._apply_shared_font_size(
+            int(font_config.get("font_size", 11) or 11), persist=False
+        )
 
     def select_mode(self, mode: str) -> None:
         self.mode = mode
@@ -3941,13 +3944,6 @@ class OCRPage(QWidget):
             image_width = 0
             if source_path and Path(source_path).is_file():
                 image_width = QImageReader(source_path).size().width()
-            elif source_path or source_hash:
-                encoded = self._find_verification_base64(
-                    source_path,
-                    {"_source_index": source_index, "_source_hash": source_hash, "_source_file": source_file},
-                )
-                if encoded:
-                    image_width = GalleryImageView.pixmap_from_base64(encoded).width()
             for source_line, line in enumerate(result.get("lines", []) or []):
                 row = parse_line(line)
                 box = boxes[source_line] if source_line < len(boxes) else None
@@ -3962,7 +3958,11 @@ class OCRPage(QWidget):
                 row["_source_path"] = source_path
                 row["_source_file"] = source_file
                 row["_source_hash"] = source_hash
-                row["_source_rect"] = self._estimated_text_rect(row, image_width)
+                row["_source_rect"] = (
+                    self._estimated_text_rect(row, image_width)
+                    if image_width > 0 or row.get("_source_box_exact")
+                    else None
+                )
                 rows.append(row)
         return rows
 
@@ -4205,8 +4205,8 @@ class OCRPage(QWidget):
             self.repository.set("qt_category_colors", self.category_colors)
         self._populate_results(redraw_plot=bool(state.get("_redraw_plot", True)))
 
-    @staticmethod
-    def _classifier_table_font_style(font_size: int) -> str:
+    @classmethod
+    def _classifier_table_font_style(cls, font_size: int) -> str:
         return (
             "QTableWidget {"
             f"font-size:{font_size}pt;"
@@ -4219,6 +4219,7 @@ class OCRPage(QWidget):
             "QTableWidget::item:selected {"
             "background-color:#FFE58A;"
             "}"
+            + cls._group_button_style(font_size)
         )
 
     @staticmethod
@@ -4263,7 +4264,6 @@ class OCRPage(QWidget):
         button.setMinimumWidth(96)
         font_size = int(self.table.property("classifierFontSize") or 11)
         button.setFont(QFont("Microsoft YaHei UI", font_size, QFont.Weight.Bold))
-        button.setStyleSheet(self._group_button_style(font_size))
         button.groupChanged.connect(self._group_combo_changed)
         button.rowClicked.connect(self._group_cell_clicked)
         return button
@@ -4873,11 +4873,16 @@ class OCRPage(QWidget):
         self._sync_report_controls()
         self._update_report()
 
-    def _apply_shared_font_size(self, size: int) -> None:
+    def _apply_shared_font_size(self, size: int, persist: bool = True) -> None:
         size = max(8, min(30, int(size)))
-        config = dict(self.repository.get("font_config", {}) or {})
-        config["font_size"] = size
-        self.repository.set("font_config", config)
+        if persist:
+            config = dict(self.repository.get("font_config", {}) or {})
+            if int(config.get("font_size", 0) or 0) != size:
+                config["font_size"] = size
+                self.repository.set("font_config", config)
+        if getattr(self, "_applied_font_size", None) == size:
+            return
+        self._applied_font_size = size
         if hasattr(self, "table"):
             self.table.setProperty("classifierFontSize", size)
             self.table.setFont(QFont("Microsoft YaHei UI", size, QFont.Weight.Bold))
@@ -4894,11 +4899,11 @@ class OCRPage(QWidget):
                         item_font = item.font()
                         item_font.setPointSize(size)
                         item.setFont(item_font)
+            group_font = QFont("Microsoft YaHei UI", size, QFont.Weight.Bold)
             for row in range(self.table.rowCount()):
                 widget = self.table.cellWidget(row, self.GROUP_COLUMN)
                 if isinstance(widget, GroupCellButton):
-                    widget.setFont(QFont("Microsoft YaHei UI", size, QFont.Weight.Bold))
-                    widget.setStyleSheet(self._group_button_style(size))
+                    widget.setFont(group_font)
             self.table.viewport().update()
         if hasattr(self, "verification_line_prefix"):
             self.verification_line_prefix.setStyleSheet(
@@ -9273,7 +9278,8 @@ class MainWindow(QMainWindow):
         if not count:
             QMessageBox.warning(self, "解析失败", "历史记录中没有可解析的有效内容")
             return
-        self.open_page(1)
+        self.stack.setCurrentIndex(1)
+        self.nav_buttons[1].setChecked(True)
 
     def refresh_data_pages(self) -> None:
         self.home_page.refresh()
