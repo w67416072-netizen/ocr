@@ -3663,17 +3663,19 @@ class OCRPage(QWidget):
         layout.addLayout(first_row)
 
         font_config = self.repository.get("font_config", {}) or {}
+        initial_size = max(8, min(30, int(font_config.get("font_size", 11) or 11)))
+        report_font = QFont("Microsoft YaHei UI", initial_size, QFont.Weight.Bold)
         editor = ResizableTableTextEdit()
         editor.set_column_widths(self._grouped_report_col_widths())
         editor.columnWidthsChanged.connect(self._save_grouped_report_col_widths)
         editor.setPlaceholderText("识别完成后将在这里生成报告")
         editor.setUndoRedoEnabled(True)
         editor.document().setDocumentMargin(4)
-        editor.setFont(QFont(
-            "Microsoft YaHei UI",
-            int(font_config.get("font_size", 11) or 11),
-            QFont.Weight.Bold,
-        ))
+        editor.setFont(report_font)
+        editor.document().setDefaultFont(report_font)
+        editor.setStyleSheet(
+            f"QTextEdit {{font-size:{initial_size}pt;font-weight:bold;}}"
+        )
         layout.addWidget(editor)
         self._report_config_state: tuple[str, str] | None = None
         self._sync_report_controls()
@@ -5078,7 +5080,9 @@ class OCRPage(QWidget):
                 f"QComboBox {{font-size:{max(14, size + 2)}px;font-weight:700;padding:0 10px;}}"
             )
         if hasattr(self, "report"):
-            self.report.setFont(QFont("Microsoft YaHei UI", size, QFont.Weight.Bold))
+            report_font = QFont("Microsoft YaHei UI", size, QFont.Weight.Bold)
+            self.report.setFont(report_font)
+            self.report.document().setDefaultFont(report_font)
             self.report.setStyleSheet(
                 f"QTextEdit {{font-size:{size}pt;font-weight:bold;}}"
             )
