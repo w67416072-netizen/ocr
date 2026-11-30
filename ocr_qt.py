@@ -2608,9 +2608,10 @@ class ResizableTableTextEdit(QTextEdit):
             return
         super().mouseReleaseEvent(event)
 
-    def _b_group_cell_at(self, pos: QPoint) -> tuple[int, int, str, int] | None:
-        """Return (record_index, line_index, line_text, total_lines) if pos is inside a B-group cell."""
-        cursor = self.cursorForPosition(pos)
+    def _b_group_cell_for_cursor(
+        self, cursor: QTextCursor
+    ) -> tuple[int, int, str, int] | None:
+        """Return (record_index, line_index, line_text, total_lines) if cursor is in a B-group cell."""
         table = cursor.currentTable()
         if table is None or table.columns() != 5:
             return None
@@ -2645,6 +2646,27 @@ class ResizableTableTextEdit(QTextEdit):
                 break
         return cell.row() - 1, chosen_pos, non_empty[chosen_pos][1], len(non_empty)
 
+    def _b_group_cell_at(self, pos: QPoint) -> tuple[int, int, str, int] | None:
+        return self._b_group_cell_for_cursor(self.cursorForPosition(pos))
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if not event.modifiers() and event.key() in (Qt.Key.Key_F5, Qt.Key.Key_F6):
+            if not event.isAutoRepeat():
+                target_group = "C" if event.key() == Qt.Key.Key_F5 else "D"
+                info = self._b_group_cell_for_cursor(self.textCursor())
+                if info is None:
+                    viewport_pos = self.viewport().mapFromGlobal(QCursor.pos())
+                    if self.viewport().rect().contains(viewport_pos):
+                        info = self._b_group_cell_at(viewport_pos)
+                if info is not None:
+                    record_index, line_index, line_text, _total_lines = info
+                    self.moveBGroupRequested.emit(
+                        record_index, line_index, line_text, target_group
+                    )
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         menu = self.createStandardContextMenu()
         info = self._b_group_cell_at(event.pos())
@@ -2652,8 +2674,8 @@ class ResizableTableTextEdit(QTextEdit):
             record_index, line_index, line_text, _total_lines = info
             first_action = menu.actions()[0] if menu.actions() else None
             display = line_text if len(line_text) <= 16 else line_text[:15] + "…"
-            for target_group in ("C", "D"):
-                action = QAction(f"将「{display}」移至 {target_group} 组", menu)
+            for target_group, shortcut_label in (("C", "F5"), ("D", "F6")):
+                action = QAction(f"将「{display}」移至 {target_group} 组	{shortcut_label}", menu)
                 action.triggered.connect(
                     lambda _checked=False, r=record_index, li=line_index, t=line_text, g=target_group:
                     self.moveBGroupRequested.emit(r, li, t, g)
@@ -5015,7 +5037,10 @@ class OCRPage(QWidget):
             self.report.apply_table_widths()
 
     def _update_grouped_report_row_cells(
-        self, record_index: int, cell_updates: tuple[tuple[int, list[str]], ...]
+        self,
+        record_index: int,
+        cell_updates: tuple[tuple[int, list[str]], ...],
+        focus_b_line: int | None = None,
     ) -> bool:
         """Update only the specified cells of one grouped-report row in place."""
         table = next(
@@ -5040,6 +5065,19 @@ class OCRPage(QWidget):
             cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
             cursor.insertText("\u2028".join(names))
         cursor.endEditBlock()
+        if focus_b_line is not None:
+            b_cell = table.cellAt(table_row, 3)
+            if b_cell.isValid():
+                b_start = b_cell.firstCursorPosition().position()
+                b_end = b_cell.lastCursorPosition().position()
+                b_names = next((names for col, names in cell_updates if col == 3), [])
+                offset = 0
+                target_line = max(0, min(focus_b_line, len(b_names) - 1)) if b_names else 0
+                for idx in range(target_line):
+                    offset += len(b_names[idx]) + 1
+                caret = QTextCursor(self.report.document())
+                caret.setPosition(min(b_start + offset, b_end))
+                self.report.setTextCursor(caret)
         return True
 
     def _grouped_report_row_map(self) -> list[dict[str, list[int]]]:
@@ -5121,7 +5159,9 @@ class OCRPage(QWidget):
                 for idx in updated_record["B"]
             ]
             patched = self._update_grouped_report_row_cells(
-                record_index, ((target_col, target_names), (3, b_names))
+                record_index,
+                ((target_col, target_names), (3, b_names)),
+                focus_b_line=line_index if b_names else None,
             )
         if not patched:
             self._update_report()
