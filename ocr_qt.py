@@ -31,7 +31,7 @@ from PySide6.QtCore import (
     QPropertyAnimation, QEvent, QObject,
 )
 from PySide6.QtGui import (
-    QBrush, QColor, QDesktopServices, QFont, QLinearGradient, QPainter, QPainterPath,
+    QAction, QBrush, QColor, QDesktopServices, QFont, QLinearGradient, QPainter, QPainterPath,
     QPen, QPixmap, QPolygonF, QIcon, QImageReader, QTextCharFormat,
     QKeySequence, QShortcut, QTextCursor, QTextLength, QTextTable, QCursor,
 )
@@ -2496,6 +2496,7 @@ class ResizableTableTextEdit(QTextEdit):
     """QTextEdit allowing direct mouse-drag resizing of 5-column grouped tables."""
 
     columnWidthsChanged = Signal(list)
+    moveBGroupRequested = Signal(int, int, str, str)
     DEFAULT_COL_WIDTHS = [10.0, 15.0, 25.0, 25.0, 25.0]
     MIN_COL_PCT = 5.0
     HIT_MARGIN = 6.0
@@ -2607,6 +2608,60 @@ class ResizableTableTextEdit(QTextEdit):
             return
         super().mouseReleaseEvent(event)
 
+    def _b_group_cell_at(self, pos: QPoint) -> tuple[int, int, str, int] | None:
+        """Return (record_index, line_index, line_text, total_lines) if pos is inside a B-group cell."""
+        cursor = self.cursorForPosition(pos)
+        table = cursor.currentTable()
+        if table is None or table.columns() != 5:
+            return None
+        cell = table.cellAt(cursor)
+        if not cell.isValid() or cell.row() < 1 or cell.column() != 3:
+            return None
+        start = cell.firstCursorPosition().position()
+        end = cell.lastCursorPosition().position()
+        if start >= end:
+            return None
+        full_cursor = QTextCursor(self.document())
+        full_cursor.setPosition(start)
+        full_cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        raw_lines = re.split(r"[\u2028\u2029\n]", full_cursor.selectedText())
+        non_empty = [
+            (idx, line.strip())
+            for idx, line in enumerate(raw_lines)
+            if line.strip()
+        ]
+        if not non_empty:
+            return None
+        before_cursor = QTextCursor(self.document())
+        before_cursor.setPosition(start)
+        before_cursor.setPosition(
+            max(start, min(cursor.position(), end)), QTextCursor.MoveMode.KeepAnchor
+        )
+        clicked_raw = len(re.split(r"[\u2028\u2029\n]", before_cursor.selectedText())) - 1
+        chosen_pos = len(non_empty) - 1
+        for pos_idx, (raw_idx, _text) in enumerate(non_empty):
+            if raw_idx >= clicked_raw:
+                chosen_pos = pos_idx
+                break
+        return cell.row() - 1, chosen_pos, non_empty[chosen_pos][1], len(non_empty)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        menu = self.createStandardContextMenu()
+        info = self._b_group_cell_at(event.pos())
+        if info is not None:
+            record_index, line_index, line_text, _total_lines = info
+            first_action = menu.actions()[0] if menu.actions() else None
+            display = line_text if len(line_text) <= 16 else line_text[:15] + "…"
+            for target_group in ("C", "D"):
+                action = QAction(f"将「{display}」移至 {target_group} 组", menu)
+                action.triggered.connect(
+                    lambda _checked=False, r=record_index, li=line_index, t=line_text, g=target_group:
+                    self.moveBGroupRequested.emit(r, li, t, g)
+                )
+                menu.insertAction(first_action, action)
+            menu.insertSeparator(first_action)
+        menu.exec(event.globalPos())
+
 
 class OCRPage(QWidget):
     # Keep table-column meanings explicit: the display order intentionally
@@ -2631,6 +2686,7 @@ class OCRPage(QWidget):
         self.rows: list[dict[str, Any]] = []
         self.verification_path = ""
         self._selection_anchor_row: int | None = None
+        self._table_dirty = False
         self.undo_stack: list[dict[str, Any]] = []
         self.redo_stack: list[dict[str, Any]] = []
         self.parsed_snapshot: dict[str, Any] = {}
@@ -3668,6 +3724,7 @@ class OCRPage(QWidget):
         editor = ResizableTableTextEdit()
         editor.set_column_widths(self._grouped_report_col_widths())
         editor.columnWidthsChanged.connect(self._save_grouped_report_col_widths)
+        editor.moveBGroupRequested.connect(self.move_b_group_from_report)
         editor.setPlaceholderText("识别完成后将在这里生成报告")
         editor.setUndoRedoEnabled(True)
         editor.document().setDocumentMargin(4)
@@ -3707,6 +3764,8 @@ class OCRPage(QWidget):
         return page, table
 
     def _switch_step(self, index: int) -> None:
+        if index == 1 and getattr(self, "_table_dirty", False):
+            self._sync_table_only()
         self.result_stack.setCurrentIndex(index)
         if index == 3:
             self._refresh_excel_preview()
@@ -3947,6 +4006,7 @@ class OCRPage(QWidget):
         self.hint.setText("请选择图片后开始识别")
         self.plot.draw_rows([])
         self.table.setRowCount(0)
+        self._table_dirty = False
         self.report.clear()
         self.verification_path = ""
         if hasattr(self, "verification_viewer"):
@@ -4530,16 +4590,17 @@ class OCRPage(QWidget):
                     )
                     font.setBold(str(style.get("font_weight", "normal")) == "bold")
                     item.setFont(font)
-                elif str(row.get("group", "")) == "C":
-                    item.setForeground(QColor(GROUP_C_GREEN))
-                elif str(row.get("group", "")) == "D":
-                    item.setForeground(QColor(GROUP_D_LIGHT_BLUE))
                 else:
-                    item.setForeground(QColor("#17191C"))
+                    item.setFont(self.table.font())
+                    if str(row.get("group", "")) == "C":
+                        item.setForeground(QColor(GROUP_C_GREEN))
+                    elif str(row.get("group", "")) == "D":
+                        item.setForeground(QColor(GROUP_D_LIGHT_BLUE))
+                    else:
+                        item.setForeground(QColor("#17191C"))
             if column == self.CONFIDENCE_COLUMN:
                 item.setText(f"● {confidence:g}" if low_confidence else str(value))
-                if low_confidence:
-                    item.setForeground(QColor("#C62828"))
+                item.setForeground(QColor("#C62828") if low_confidence else QColor("#17191C"))
             if column == self.CATEGORY_COLUMN:
                 item.setToolTip(str(row.get("category_key", "数据区")))
             if column == self.GROUP_COLUMN:
@@ -4596,19 +4657,23 @@ class OCRPage(QWidget):
         self.table.viewport().update()
         self._update_report()
 
-    def _populate_results(self, redraw_plot: bool = True) -> None:
+    def _sync_table_only(self) -> None:
         self.table.setUpdatesEnabled(False)
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.rows))
         for row_index, row in enumerate(self.rows):
-            self._update_table_row(row_index, row, create=True)
+            self._update_table_row(row_index, row, create=False)
         self.table.blockSignals(False)
         self.table.setUpdatesEnabled(True)
         self.table.viewport().update()
+        self._table_dirty = False
+        self._sync_verification_from_table()
+
+    def _populate_results(self, redraw_plot: bool = True) -> None:
+        self._sync_table_only()
         if redraw_plot:
             self.plot.category_colors = dict(self.category_colors)
             self.plot.draw_rows(self.rows)
-        self._sync_verification_from_table()
         self._update_report()
 
     def _sync_table_classifications(self) -> None:
@@ -4948,6 +5013,123 @@ class OCRPage(QWidget):
         if isinstance(self.report, ResizableTableTextEdit):
             self.report.set_column_widths(widths)
             self.report.apply_table_widths()
+
+    def _update_grouped_report_row_cells(
+        self, record_index: int, cell_updates: tuple[tuple[int, list[str]], ...]
+    ) -> bool:
+        """Update only the specified cells of one grouped-report row in place."""
+        table = next(
+            (
+                frame for frame in self.report.document().rootFrame().childFrames()
+                if isinstance(frame, QTextTable) and frame.columns() == 5
+            ),
+            None,
+        )
+        table_row = record_index + 1
+        if table is None or not 1 <= table_row < table.rows():
+            return False
+        cursor = QTextCursor(self.report.document())
+        cursor.beginEditBlock()
+        for col, names in cell_updates:
+            cell = table.cellAt(table_row, col)
+            if not cell.isValid():
+                continue
+            start = cell.firstCursorPosition().position()
+            end = cell.lastCursorPosition().position()
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText("\u2028".join(names))
+        cursor.endEditBlock()
+        return True
+
+    def _grouped_report_row_map(self) -> list[dict[str, list[int]]]:
+        """Map each visual grouped-report record to its underlying self.rows indices."""
+        records: list[dict[str, list[int]]] = []
+        current: dict[str, list[int]] = {"A": [], "B": [], "C": [], "D": []}
+        has_a = False
+        for row_index, row in enumerate(self.rows):
+            _marker_count, name = self._split_blank_line_markers(str(row.get("label", "")))
+            group = str(row.get("group", "B"))
+            if group == "A":
+                if has_a:
+                    records.append(current)
+                    current = {"A": [], "B": [], "C": [], "D": []}
+                current["A"].append(row_index)
+                has_a = bool(name)
+            elif group in {"B", "C", "D"}:
+                current[group].append(row_index)
+        if has_a or current["B"] or current["C"] or current["D"]:
+            records.append(current)
+        return records
+
+    def move_b_group_from_report(
+        self, record_index: int, line_index: int, line_text: str, target_group: str
+    ) -> None:
+        """Move one B-group entry of a grouped-report row to the end of C-group or D-group."""
+        if target_group not in {"C", "D"}:
+            return
+        records = self._grouped_report_row_map()
+        if not 0 <= record_index < len(records):
+            return
+        record = records[record_index]
+        b_indices = record["B"]
+        target_indices = record[target_group]
+        if not b_indices:
+            return
+        chosen: int | None = None
+        if 0 <= line_index < len(b_indices):
+            candidate = b_indices[line_index]
+            _, candidate_name = self._split_blank_line_markers(
+                str(self.rows[candidate].get("label", ""))
+            )
+            if not line_text or candidate_name == line_text:
+                chosen = candidate
+        if chosen is None and line_text:
+            for idx in b_indices:
+                _, name = self._split_blank_line_markers(str(self.rows[idx].get("label", "")))
+                if name == line_text:
+                    chosen = idx
+                    break
+        if chosen is None and 0 <= line_index < len(b_indices):
+            chosen = b_indices[line_index]
+        if chosen is None:
+            return
+
+        self._snapshot(redraw_plot=False)
+        v_scroll = self.report.verticalScrollBar().value()
+        moved_row = self.rows[chosen]
+        moved_row["group"] = target_group
+
+        if target_indices:
+            last_target = max(target_indices)
+            insert_at = last_target + 1 - (1 if chosen <= last_target else 0)
+            self.rows.pop(chosen)
+            self.rows.insert(insert_at, moved_row)
+
+        self._table_dirty = True
+        target_col = 2 if target_group == "C" else 4
+        updated_records = self._grouped_report_row_map()
+        patched = False
+        if 0 <= record_index < len(updated_records):
+            updated_record = updated_records[record_index]
+            target_names = [
+                self._split_blank_line_markers(str(self.rows[idx].get("label", "")))[1]
+                for idx in updated_record[target_group]
+            ]
+            b_names = [
+                self._split_blank_line_markers(str(self.rows[idx].get("label", "")))[1]
+                for idx in updated_record["B"]
+            ]
+            patched = self._update_grouped_report_row_cells(
+                record_index, ((target_col, target_names), (3, b_names))
+            )
+        if not patched:
+            self._update_report()
+            self.report.verticalScrollBar().setValue(v_scroll)
+        _, moved_name = self._split_blank_line_markers(str(moved_row.get("label", "")))
+        message = f"已将「{moved_name}」从 B 组移至 {target_group} 组"
+        self.statusChanged.emit("done", message)
+        self._show_top_notice("success", message, 2200)
 
     @staticmethod
     def _markdown_escape_cell(value: Any) -> str:
