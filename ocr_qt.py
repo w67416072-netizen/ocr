@@ -49,8 +49,6 @@ from PySide6.QtWidgets import (
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib import font_manager, rcParams
-from matplotlib.path import Path as MplPath
-from matplotlib.widgets import LassoSelector
 
 from qt_backend import (
     MODE_NAMES, OCRWorker, Repository, image_hash, key_available, parse_line,
@@ -816,9 +814,96 @@ class DropZone(QFrame):
         )
 
 
+DEFAULT_CATEGORY_PALETTE = {
+    "5": "#2563EB",
+    "4": "#16A34A",
+    "3": "#EA580C",
+    "2": "#9333EA",
+    "1": "#DB2777",
+    "0": "#0891B2",
+}
+FALLBACK_CATEGORY_COLORS = (
+    "#2563EB", "#16A34A", "#EA580C", "#9333EA", "#DB2777", "#0891B2", "#4F46E5",
+)
+
+
+def evaluate_curve_y(curve: list[tuple[float, float]], x: float) -> float:
+    """Evaluate a sorted polyline curve y = f(x) with horizontal edge extension."""
+    if not curve:
+        return 0.0
+    if len(curve) == 1 or x <= curve[0][0]:
+        return float(curve[0][1])
+    if x >= curve[-1][0]:
+        return float(curve[-1][1])
+    low, high = 0, len(curve) - 1
+    while low + 1 < high:
+        mid = (low + high) // 2
+        if curve[mid][0] <= x:
+            low = mid
+        else:
+            high = mid
+    x0, y0 = curve[low]
+    x1, y1 = curve[high]
+    if abs(x1 - x0) <= 1e-9:
+        return float(y0)
+    ratio = (x - x0) / (x1 - x0)
+    return float(y0 + (y1 - y0) * ratio)
+
+
+def normalize_drawn_curve(
+    raw_points: list[tuple[float, float]], x_span: float
+) -> list[tuple[float, float]]:
+    """Convert raw mouse-drag points into a clean, x-monotonic, lightly smoothed curve."""
+    if len(raw_points) < 2:
+        return []
+    ordered = sorted(raw_points, key=lambda pt: pt[0])
+    min_x, max_x = ordered[0][0], ordered[-1][0]
+    min_span = max(1e-6, abs(x_span) * 0.015)
+    if (max_x - min_x) < min_span:
+        return []
+
+    # Bucket points with nearly identical X so f(x) is strictly single-valued.
+    bucket_eps = max(1e-6, abs(x_span) * 0.008)
+    merged: list[tuple[float, float]] = []
+    group_x: list[float] = [ordered[0][0]]
+    group_y: list[float] = [ordered[0][1]]
+    for px, py in ordered[1:]:
+        if px - group_x[0] <= bucket_eps:
+            group_x.append(px)
+            group_y.append(py)
+        else:
+            merged.append((
+                sum(group_x) / len(group_x),
+                sum(group_y) / len(group_y),
+            ))
+            group_x = [px]
+            group_y = [py]
+    merged.append((sum(group_x) / len(group_x), sum(group_y) / len(group_y)))
+    if len(merged) < 2:
+        return []
+
+    # Light 3-point moving average on interior points to reduce hand jitter.
+    if len(merged) >= 3:
+        smoothed = [merged[0]]
+        for idx in range(1, len(merged) - 1):
+            smoothed.append((
+                merged[idx][0],
+                (merged[idx - 1][1] + 2.0 * merged[idx][1] + merged[idx + 1][1]) / 4.0,
+            ))
+        smoothed.append(merged[-1])
+        merged = smoothed
+
+    # Cap total vertices to keep rendering and hit-testing snappy.
+    max_vertices = 80
+    if len(merged) > max_vertices:
+        step = (len(merged) - 1) / (max_vertices - 1)
+        merged = [merged[round(i * step)] for i in range(max_vertices)]
+
+    return [(round(float(px), 1), round(float(py), 1)) for px, py in merged]
+
+
 class PlotCanvas(FigureCanvasQTAgg):
-    thresholdsChanged = Signal(list, list)
-    pointsLassoed = Signal(list)
+    dividersChanged = Signal(list, list, list, list)
     statusRequested = Signal(str, str)
 
     def __init__(self) -> None:
@@ -827,43 +912,55 @@ class PlotCanvas(FigureCanvasQTAgg):
         super().__init__(self.figure)
         self.rows: list[dict[str, Any]] = []
         self.thresholds: list[float] = []
-        self.lasso: LassoSelector | None = None
-        self.lasso_enabled = False
+        self.curves: list[list[tuple[float, float]]] = []
+        self.curve_enabled = False
         self.category_colors: dict[str, str] = {}
         self.scatter_artist = None
         self.annotation_artists: list[tuple[dict[str, Any], Any]] = []
-        self.threshold_artists: list[Any] = []
-        self._pending_threshold_previous: list[float] | None = None
-        self._threshold_change_timer = QTimer(self)
-        self._threshold_change_timer.setSingleShot(True)
-        self._threshold_change_timer.setInterval(0)
-        self._threshold_change_timer.timeout.connect(self._emit_threshold_change)
-        self.mpl_connect("button_press_event", self._plot_clicked)
+        self.divider_artists: list[Any] = []
+        self._drawing_curve = False
+        self._draft_points: list[tuple[float, float]] = []
+        self._draft_widget_points: list[QPointF] = []
+        self._pending_previous: tuple[list[float], list[list[tuple[float, float]]]] | None = None
+        self._divider_change_timer = QTimer(self)
+        self._divider_change_timer.setSingleShot(True)
+        self._divider_change_timer.setInterval(0)
+        self._divider_change_timer.timeout.connect(self._emit_divider_change)
+        self.mpl_connect("button_press_event", self._plot_pressed)
+        self.mpl_connect("motion_notify_event", self._plot_moved)
+        self.mpl_connect("button_release_event", self._plot_released)
         self.mpl_connect("draw_event", self._plot_drawn)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.draw_rows([])
 
+    def _color_for_row(self, row: dict[str, Any]) -> str:
+        if row.get("marked", False):
+            return "#D14343"
+        category = str(row.get("category", ""))
+        custom = self.category_colors.get(category)
+        if custom:
+            return custom
+        if category in DEFAULT_CATEGORY_PALETTE:
+            return DEFAULT_CATEGORY_PALETTE[category]
+        try:
+            idx = abs(int(category)) % len(FALLBACK_CATEGORY_COLORS)
+            return FALLBACK_CATEGORY_COLORS[idx]
+        except ValueError:
+            return "#2B78C5"
+
     def draw_rows(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
-        # LassoSelector owns matplotlib artists tied to the current axes
-        # contents. Disconnect before clear and recreate after every redraw.
-        if self.lasso is not None:
-            self.lasso.disconnect_events()
-            self.lasso = None
+        self._cancel_draft_artist()
         ax = self.axes
         ax.clear()
         self.scatter_artist = None
         self.annotation_artists = []
-        self.threshold_artists = []
+        self.divider_artists = []
         ax.set_facecolor("white")
         if rows:
             xs = [row["x"] for row in rows]
             ys = [row["y"] for row in rows]
-            colors = [
-                "#D14343" if row.get("marked", False)
-                else self.category_colors.get(str(row.get("category", "")), "#2B78C5")
-                for row in rows
-            ]
+            colors = [self._color_for_row(row) for row in rows]
             sizes = [70 if row.get("marked", False) else 38 for row in rows]
             self.scatter_artist = ax.scatter(xs, ys, s=sizes, color=colors, zorder=4)
             for row in rows:
@@ -886,44 +983,69 @@ class PlotCanvas(FigureCanvasQTAgg):
                        marker="s", s=28, color=YELLOW, zorder=5, clip_on=False)
             spine_color = YELLOW
         ax.grid(True, color="#EAECF0", linewidth=.8)
-        self._add_threshold_artists()
+        ax.autoscale_view()
+        ax.set_autoscale_on(False)
+        self._add_divider_artists()
         ax.tick_params(colors="#6F747C", labelsize=9)
         for spine in ax.spines.values():
             spine.set_color(spine_color)
             spine.set_linewidth(1.1)
         self.figure.tight_layout(pad=2.2)
         self.draw_idle()
-        self._reset_lasso()
 
-    def _add_threshold_artists(self) -> None:
-        self.threshold_artists = [
-            self.axes.axhline(
-                threshold, color="#D49A00", linestyle="--", linewidth=1.2, alpha=.75
+    def _add_divider_artists(self) -> None:
+        self.divider_artists = []
+        x_min, x_max = self.axes.get_xlim()
+        for threshold in self.thresholds:
+            self.divider_artists.append(
+                self.axes.axhline(
+                    threshold, color="#D49A00", linestyle="--", linewidth=1.3, alpha=.82, zorder=3
+                )
             )
-            for threshold in self.thresholds
-        ]
+        for curve in self.curves:
+            if len(curve) < 2:
+                continue
+            xs = [pt[0] for pt in curve]
+            ys = [pt[1] for pt in curve]
+            (main_line,) = self.axes.plot(
+                xs, ys, color="#E06C00", linestyle="--", linewidth=1.5, alpha=.88, zorder=3,
+                scalex=False, scaley=False,
+            )
+            self.divider_artists.append(main_line)
+            if x_min < xs[0]:
+                (left_ext,) = self.axes.plot(
+                    [x_min, xs[0]], [ys[0], ys[0]],
+                    color="#E06C00", linestyle=":", linewidth=1.1, alpha=.45, zorder=2,
+                    scalex=False, scaley=False,
+                )
+                self.divider_artists.append(left_ext)
+            if xs[-1] < x_max:
+                (right_ext,) = self.axes.plot(
+                    [xs[-1], x_max], [ys[-1], ys[-1]],
+                    color="#E06C00", linestyle=":", linewidth=1.1, alpha=.45, zorder=2,
+                    scalex=False, scaley=False,
+                )
+                self.divider_artists.append(right_ext)
 
-    def _refresh_threshold_artists(self) -> None:
-        for artist in self.threshold_artists:
+    def _refresh_divider_artists(self) -> None:
+        for artist in self.divider_artists:
             try:
                 artist.remove()
             except ValueError:
                 pass
-        self._add_threshold_artists()
-        # Match the classic UI: paint the line synchronously before the
-        # deferred classification/table refresh is allowed to start.
+        self._add_divider_artists()
         self.draw()
         self.repaint()
 
     def _show_added_threshold_immediately(self, threshold: float) -> None:
         artist = self.axes.axhline(
-            threshold, color="#D49A00", linestyle="--", linewidth=1.2, alpha=.75
+            threshold, color="#D49A00", linestyle="--", linewidth=1.3, alpha=.82, zorder=3
         )
-        self.threshold_artists.append(artist)
+        self.divider_artists.append(artist)
         self.axes.draw_artist(artist)
         self.blit(self.axes.bbox)
         self.repaint()
-        self._threshold_change_timer.start()
+        self._divider_change_timer.start()
 
     def sync_row_styles(self, rows: list[dict[str, Any]],
                         category_colors: dict[str, str]) -> None:
@@ -932,11 +1054,7 @@ class PlotCanvas(FigureCanvasQTAgg):
         self.category_colors = dict(category_colors)
         if self.scatter_artist is not None and self.annotation_artists:
             plotted_rows = [row for row, _annotation in self.annotation_artists]
-            colors = [
-                "#D14343" if row.get("marked", False)
-                else self.category_colors.get(str(row.get("category", "")), "#2B78C5")
-                for row in plotted_rows
-            ]
+            colors = [self._color_for_row(row) for row in plotted_rows]
             sizes = [70 if row.get("marked", False) else 38 for row in plotted_rows]
             self.scatter_artist.set_facecolors(colors)
             self.scatter_artist.set_sizes(sizes)
@@ -946,85 +1064,173 @@ class PlotCanvas(FigureCanvasQTAgg):
                 annotation.set_fontweight("bold" if marked else "normal")
         self.draw_idle()
 
-    def set_lasso_mode(self, enabled: bool) -> None:
-        self.lasso_enabled = enabled
-        self._reset_lasso()
+    def set_curve_mode(self, enabled: bool) -> None:
+        self.curve_enabled = bool(enabled)
+        if not self.curve_enabled:
+            self._cancel_draft_artist()
+            self.draw_idle()
 
-    def cancel_lasso(self) -> bool:
-        if not self.lasso_enabled or self.lasso is None:
+    def _cancel_draft_artist(self) -> None:
+        self._drawing_curve = False
+        self._draft_points.clear()
+        self._draft_widget_points.clear()
+
+    def _event_widget_point(self, event) -> QPointF:
+        gui_event = getattr(event, "guiEvent", None)
+        if gui_event is not None and hasattr(gui_event, "position"):
+            return QPointF(gui_event.position())
+        return QPointF(self.mapFromGlobal(QCursor.pos()))
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if not self._drawing_curve or len(self._draft_widget_points) < 2:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor("#E04B3F"), 2.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        curve_path = QPainterPath(self._draft_widget_points[0])
+        for pt in self._draft_widget_points[1:]:
+            curve_path.lineTo(pt)
+        painter.drawPath(curve_path)
+        painter.end()
+
+    def cancel_curve_drawing(self) -> bool:
+        if not self._drawing_curve:
             return False
-        # Disconnect the selector that owns the in-progress mouse gesture and
-        # create a fresh one.  Completed categories are data on OCRPage and are
-        # therefore left untouched.
-        self._reset_lasso()
-        self.draw_idle()
+        self._cancel_draft_artist()
+        self.update()
         return True
 
-    def _reset_lasso(self) -> None:
-        if self.lasso is not None:
-            self.lasso.disconnect_events()
-            self.lasso = None
-        if self.lasso_enabled:
-            self.lasso = LassoSelector(self.axes, onselect=self._lasso_selected,
-                                       props={"color": "#E04B3F", "linewidth": 1.5})
+    def _remove_nearest_divider(self, xdata: float, ydata: float) -> bool:
+        if not self.thresholds and not self.curves:
+            return False
+        span = max(1.0, abs(self.axes.get_ylim()[1] - self.axes.get_ylim()[0]))
+        tolerance = span * 0.05
+        best_kind = ""
+        best_index = -1
+        best_dist = tolerance + 1.0
 
-    def _plot_clicked(self, event) -> None:
-        if self.lasso_enabled or event.inaxes != self.axes or event.ydata is None:
-            return
-        previous = list(self.thresholds)
-        changed = False
-        added_value: float | None = None
-        removed_value: float | None = None
-        if event.button == 1:
-            value = round(float(event.ydata), 1)
-            if value not in self.thresholds:
-                self.thresholds.append(value)
-                self.thresholds.sort()
-                changed = True
-                added_value = value
-        elif event.button == 3 and self.thresholds:
-            closest = min(self.thresholds, key=lambda value: abs(value - event.ydata))
-            span = max(1.0, self.axes.get_ylim()[1] - self.axes.get_ylim()[0])
-            if abs(closest - event.ydata) <= span * .05:
-                self.thresholds.remove(closest)
-                changed = True
-                removed_value = closest
+        for idx, threshold in enumerate(self.thresholds):
+            dist = abs(threshold - ydata)
+            if dist <= tolerance and dist < best_dist:
+                best_dist = dist
+                best_kind = "line"
+                best_index = idx
+
+        for idx, curve in enumerate(self.curves):
+            curve_y = evaluate_curve_y(curve, xdata)
+            dist = abs(curve_y - ydata)
+            if dist <= tolerance and dist < best_dist:
+                best_dist = dist
+                best_kind = "curve"
+                best_index = idx
+
+        if not best_kind:
+            return False
+
+        if self._pending_previous is None:
+            self._pending_previous = (list(self.thresholds), copy.deepcopy(self.curves))
+        if best_kind == "line":
+            removed = self.thresholds.pop(best_index)
+            self._refresh_divider_artists()
+            self.statusRequested.emit("done", f"直线已删除 · Y={removed:g}")
         else:
+            self.curves.pop(best_index)
+            self._refresh_divider_artists()
+            self.statusRequested.emit("done", "曲线已删除")
+        if not self._divider_change_timer.isActive():
+            self._divider_change_timer.start()
+        return True
+
+    def _plot_pressed(self, event) -> None:
+        if event.inaxes != self.axes or event.xdata is None or event.ydata is None:
             return
-        if not changed:
+        if event.button == 3:
+            if self._drawing_curve:
+                self.cancel_curve_drawing()
+                return
+            self._remove_nearest_divider(float(event.xdata), float(event.ydata))
             return
-        if self._pending_threshold_previous is None:
-            self._pending_threshold_previous = previous
-        if added_value is not None:
-            self._show_added_threshold_immediately(added_value)
-            self.statusRequested.emit("done", f"直线添加成功 · Y={added_value:g}")
-        else:
-            self._refresh_threshold_artists()
-            if removed_value is not None:
-                self.statusRequested.emit("done", f"直线已删除 · Y={removed_value:g}")
+        if event.button != 1:
+            return
+
+        if self.curve_enabled:
+            self._cancel_draft_artist()
+            self._drawing_curve = True
+            self._draft_points = [(float(event.xdata), float(event.ydata))]
+            self._draft_widget_points = [self._event_widget_point(event)]
+            self.update()
+            return
+
+        value = round(float(event.ydata), 1)
+        if value in self.thresholds:
+            return
+        if self._pending_previous is None:
+            self._pending_previous = (list(self.thresholds), copy.deepcopy(self.curves))
+        self.thresholds.append(value)
+        self.thresholds.sort()
+        self._show_added_threshold_immediately(value)
+        self.statusRequested.emit("done", f"直线添加成功 · Y={value:g}")
+
+    def _plot_moved(self, event) -> None:
+        if not self._drawing_curve or event.inaxes != self.axes:
+            return
+        if event.xdata is None or event.ydata is None:
+            return
+        widget_pt = self._event_widget_point(event)
+        if self._draft_widget_points:
+            last = self._draft_widget_points[-1]
+            if abs(widget_pt.x() - last.x()) < 1.5 and abs(widget_pt.y() - last.y()) < 1.5:
+                return
+        self._draft_points.append((float(event.xdata), float(event.ydata)))
+        self._draft_widget_points.append(widget_pt)
+        self.update()
+
+    def _plot_released(self, event) -> None:
+        if not self._drawing_curve or event.button != 1:
+            return
+        if event.inaxes == self.axes and event.xdata is not None and event.ydata is not None:
+            self._draft_points.append((float(event.xdata), float(event.ydata)))
+        raw_points = list(self._draft_points)
+        self._cancel_draft_artist()
+        x_span = abs(self.axes.get_xlim()[1] - self.axes.get_xlim()[0])
+        curve = normalize_drawn_curve(raw_points, x_span)
+        if not curve:
+            self.update()
+            self.statusRequested.emit("warning", "请按住鼠标左键横向拖动绘制曲线")
+            return
+        if self._pending_previous is None:
+            self._pending_previous = (list(self.thresholds), copy.deepcopy(self.curves))
+        self.curves.append(curve)
+        self._refresh_divider_artists()
+        self.statusRequested.emit("done", f"曲线添加成功 · 当前共 {len(self.curves)} 条曲线")
+        if not self._divider_change_timer.isActive():
+            self._divider_change_timer.start()
 
     def _plot_drawn(self, _event) -> None:
         if (
-            self._pending_threshold_previous is not None
-            and not self._threshold_change_timer.isActive()
+            self._pending_previous is not None
+            and not self._divider_change_timer.isActive()
         ):
-            self._threshold_change_timer.start()
+            self._divider_change_timer.start()
 
-    def _emit_threshold_change(self) -> None:
-        previous = self._pending_threshold_previous
-        self._pending_threshold_previous = None
-        if previous is not None and previous != self.thresholds:
-            self.thresholdsChanged.emit(list(self.thresholds), previous)
-
-    def _lasso_selected(self, vertices) -> None:
-        if not self.rows:
-            self.pointsLassoed.emit([])
+    def _emit_divider_change(self) -> None:
+        previous = self._pending_previous
+        self._pending_previous = None
+        if previous is None:
             return
-        path = MplPath(vertices)
-        points = [(row["x"], row["y"]) for row in self.rows]
-        indices = [index for index, inside in enumerate(path.contains_points(points)) if inside]
-        self.pointsLassoed.emit(indices)
-
+        prev_thresholds, prev_curves = previous
+        if prev_thresholds != self.thresholds or prev_curves != self.curves:
+            self.dividersChanged.emit(
+                list(self.thresholds),
+                copy.deepcopy(self.curves),
+                prev_thresholds,
+                prev_curves,
+            )
 
 class CropCanvas(QWidget):
     """Crop viewer with zoom, pan, and draggable corner handles."""
@@ -2712,9 +2918,7 @@ class OCRPage(QWidget):
         self.undo_stack: list[dict[str, Any]] = []
         self.redo_stack: list[dict[str, Any]] = []
         self.parsed_snapshot: dict[str, Any] = {}
-        self.lasso_count = 0
-        self.lasso_categories: list[str] = []
-        self.lasso_undo_history: list[dict[str, Any]] = []
+
         self.mode = "accurate"
         self.category_colors = dict(self.repository.get("qt_category_colors", {}) or {})
         self.notice_timer = QTimer(self)
@@ -2880,9 +3084,9 @@ class OCRPage(QWidget):
         self.top_notice.setMinimumHeight(38)
         self.top_notice.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         notice_layout.addWidget(self.top_notice, 1)
-        self.notice_undo_button = QPushButton("撤销本次圈选")
+        self.notice_undo_button = QPushButton("撤销")
         self.notice_undo_button.setMinimumHeight(28)
-        self.notice_undo_button.clicked.connect(self.undo_last_lasso)
+        self.notice_undo_button.clicked.connect(self.undo)
         self.notice_undo_button.hide()
         notice_layout.addWidget(self.notice_undo_button)
         self.top_notice_bar.hide()
@@ -2986,16 +3190,16 @@ class OCRPage(QWidget):
         self.coordinate_layout.setContentsMargins(0, 0, 0, 0)
         self.coordinate_layout.setSpacing(3)
         self.line_radio = QRadioButton("直线模式")
-        self.lasso_radio = QRadioButton("圈选模式")
+        self.curve_radio = QRadioButton("曲线模式")
         self.line_radio.setChecked(True)
-        self.line_radio.toggled.connect(lambda checked: self.plot.set_lasso_mode(not checked) if hasattr(self, "plot") else None)
-        self.lasso_radio.toggled.connect(self._lasso_mode_changed)
+        self.line_radio.toggled.connect(lambda checked: self.plot.set_curve_mode(not checked) if hasattr(self, "plot") else None)
+        self.curve_radio.toggled.connect(self._curve_mode_changed)
         self.coordinate_layout.addWidget(self.line_radio)
-        self.coordinate_layout.addWidget(self.lasso_radio)
-        self.clear_classification_button = QPushButton("清理直线和圈选分类")
+        self.coordinate_layout.addWidget(self.curve_radio)
+        self.clear_classification_button = QPushButton("清理分割线分类")
         self.clear_classification_button.setFixedHeight(30)
         self.clear_classification_button.clicked.connect(
-            self.clear_line_and_lasso_classification
+            self.clear_divider_classification
         )
         self.coordinate_layout.addWidget(self.clear_classification_button)
         scroll_layout.addLayout(self.coordinate_layout)
@@ -3048,8 +3252,7 @@ class OCRPage(QWidget):
         result_layout.setContentsMargins(10, 10, 10, 10)
         self.result_stack = QStackedWidget()
         self.plot = PlotCanvas()
-        self.plot.thresholdsChanged.connect(self.classify_thresholds)
-        self.plot.pointsLassoed.connect(self.classify_lasso)
+        self.plot.dividersChanged.connect(self.classify_dividers)
         self.plot.statusRequested.connect(self._plot_status_requested)
         self.result_stack.addWidget(self.plot)
         self.table_page, self.table = self._build_table_page()
@@ -3063,9 +3266,9 @@ class OCRPage(QWidget):
         self.page_undo_shortcut = QShortcut(QKeySequence.StandardKey.Undo, self)
         self.page_undo_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.page_undo_shortcut.activated.connect(self.undo)
-        self.cancel_lasso_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        self.cancel_lasso_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self.cancel_lasso_shortcut.activated.connect(self.cancel_lasso_selection)
+        self.cancel_curve_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self.cancel_curve_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.cancel_curve_shortcut.activated.connect(self.cancel_curve_drawing)
         self.apply_layout_scale(1.0, 1.0, 1.0)
 
     def apply_layout_scale(self, x_scale: float, y_scale: float,
@@ -3778,10 +3981,17 @@ class OCRPage(QWidget):
         table.setAlternatingRowColors(False)
         table.setWordWrap(True)
         table.setShowGrid(True)
-        table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for column, width in enumerate((70, 180, 260, 260, 260)):
-            table.setColumnWidth(column, width)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.verticalHeader().setMinimumSectionSize(28)
+        table_header = table.horizontalHeader()
+        table_header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        table_header.setStretchLastSection(False)
+        table_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        table_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        for column in (2, 3, 4):
+            table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+        table.setColumnWidth(0, 54)
+        table.setColumnWidth(1, 96)
         layout.addWidget(table, 1)
         return page, table
 
@@ -3800,14 +4010,13 @@ class OCRPage(QWidget):
         grouped_rows = self._grouped_excel_rows(entries)
         table.setRowCount(len(grouped_rows))
         for row_index, row in enumerate(grouped_rows):
-            line_count = 1
             for column, key in enumerate(("辈分", "t1(A组)", "t2(C组)", "t3(B组)", "d(D组)")):
                 value = str(row.get(key, ""))
                 item = QTableWidgetItem(value)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
                 table.setItem(row_index, column, item)
-                line_count = max(line_count, value.count("\n") + 1)
-            table.setRowHeight(row_index, max(28, line_count * 22))
+        table.resizeRowsToContents()
+        QTimer.singleShot(0, table.resizeRowsToContents)
 
     def _show_top_notice(self, state: str, text: str, duration: int = 4200,
                          undo_available: bool = False) -> None:
@@ -3852,47 +4061,42 @@ class OCRPage(QWidget):
         self.notice_animation.setEndValue(0.0)
         self.notice_animation.start()
 
-    def _lasso_mode_changed(self, checked: bool) -> None:
+    def _curve_mode_changed(self, checked: bool) -> None:
         if checked:
             self._show_top_notice(
-                "info", "圈选模式已开启：按住鼠标左键围住文字点，松开后自动分类。", 5000
+                "info", "曲线模式已开启：按住左键横向拖动绘制分割曲线，右键可删除，Esc 取消绘制。", 5000
             )
         elif hasattr(self, "top_notice"):
-            self._show_top_notice("info", "已切换为直线模式：左键添加分割线，右键删除。", 2800)
+            self._show_top_notice("info", "已切换为直线模式：左键添加水平分割线，右键删除分割线。", 2800)
 
     def _plot_status_requested(self, state: str, text: str) -> None:
         self.statusChanged.emit(state, text)
-        if text.startswith("直线添加成功"):
+        if text.startswith(("直线添加成功", "曲线添加成功")):
             self._show_top_notice("success", text, 2200)
+        elif state == "warning":
+            self._show_top_notice("warning", text, 2600)
 
-    def cancel_lasso_selection(self) -> None:
-        if hasattr(self, "plot") and self.plot.cancel_lasso():
-            self._show_top_notice("info", "已取消当前未完成的圈选轨迹，已有分类不受影响。", 3200)
-            self.statusChanged.emit("done", "已取消当前圈选轨迹")
+    def cancel_curve_drawing(self) -> None:
+        if hasattr(self, "plot") and self.plot.cancel_curve_drawing():
+            self._show_top_notice("info", "已取消当前未完成的曲线绘制，已有分类不受影响。", 2800)
+            self.statusChanged.emit("done", "已取消当前曲线绘制")
 
-    def clear_line_and_lasso_classification(self) -> None:
+    def clear_divider_classification(self) -> None:
         line_count = len(self.plot.thresholds)
-        lasso_keys = {
-            str(row.get("category_key", ""))
-            for row in self.rows
-            if str(row.get("category_key", "")).startswith("圈选提取")
-        }
-        lasso_count = max(len(lasso_keys), len(self.lasso_categories))
-        if not line_count and not lasso_count:
-            self._show_top_notice("info", "当前没有可清理的直线或圈选分类。", 2600)
+        curve_count = len(self.plot.curves)
+        if not line_count and not curve_count:
+            self._show_top_notice("info", "当前没有可清理的直线或曲线分割线。", 2600)
             return
         self._snapshot()
-        self.plot._threshold_change_timer.stop()
-        self.plot._pending_threshold_previous = None
+        self.plot._divider_change_timer.stop()
+        self.plot._pending_previous = None
         self.plot.thresholds.clear()
-        self.lasso_categories.clear()
-        self.lasso_undo_history.clear()
-        self.lasso_count = 0
+        self.plot.curves.clear()
         for row in self.rows:
             row["category_key"] = "数据区"
         self._apply_classification_rules()
         self._populate_results()
-        message = f"已清理 {line_count} 条直线和 {lasso_count} 个圈选分类。"
+        message = f"已清理 {line_count} 条直线和 {curve_count} 条曲线分割线。"
         self._show_top_notice("success", message, 3200)
         self.statusChanged.emit("done", message.rstrip("。"))
 
@@ -4020,10 +4224,8 @@ class OCRPage(QWidget):
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.parsed_snapshot = {}
-        self.lasso_categories.clear()
-        self.lasso_undo_history.clear()
-        self.lasso_count = 0
         self.plot.thresholds.clear()
+        self.plot.curves.clear()
         self.drop_zone.label.setText("拖拽图片到此处\n或点击选择图片")
         self.hint.setText("请选择图片后开始识别")
         self.plot.draw_rows([])
@@ -4094,10 +4296,8 @@ class OCRPage(QWidget):
             row["category_key"] = "数据区"
         self.undo_stack.clear()
         self.redo_stack.clear()
-        self.lasso_categories.clear()
-        self.lasso_undo_history.clear()
-        self.lasso_count = 0
         self.plot.thresholds.clear()
+        self.plot.curves.clear()
         self._apply_classification_rules()
         self.parsed_snapshot = self._capture_classifier_state()
         self.repository.set("book_name", self.book_name.text().strip())
@@ -4189,10 +4389,8 @@ class OCRPage(QWidget):
             row["category_key"] = "数据区"
         self.undo_stack.clear()
         self.redo_stack.clear()
-        self.lasso_categories.clear()
-        self.lasso_undo_history.clear()
-        self.lasso_count = 0
         self.plot.thresholds.clear()
+        self.plot.curves.clear()
         self._apply_classification_rules()
         self.parsed_snapshot = self._capture_classifier_state()
         self._populate_results()
@@ -4205,65 +4403,48 @@ class OCRPage(QWidget):
         return len(self.rows)
 
     def _apply_classification_rules(self, reorder: bool = True) -> None:
-        """Apply the legacy section ordering and dynamic 1–5 category labels."""
+        """Apply unified straight-line + curve divider banding with dynamic 1–5 labels."""
         if not self.rows:
             return
 
-        active_lasso = []
-        for name in self.lasso_categories:
-            if any(str(row.get("category_key", "")) == name for row in self.rows):
-                active_lasso.append(name)
-        self.lasso_categories = active_lasso
-
-        # New lasso names are inserted at the front.  Number them in creation
-        # order so the first selection is always 5, then 4, 3, ...
-        lasso_sections: list[tuple[str, list[int]]] = []
-        lasso_indices: set[int] = set()
-        for name in reversed(self.lasso_categories):
-            indices = [
-                index for index, row in enumerate(self.rows)
-                if str(row.get("category_key", "")) == name
-            ]
-            if indices:
-                lasso_sections.append((name, indices))
-                lasso_indices.update(indices)
-
-        remaining = [index for index in range(len(self.rows)) if index not in lasso_indices]
         thresholds = sorted(float(value) for value in self.plot.thresholds)
-        line_sections: list[tuple[str, list[int]]] = []
-        if remaining:
-            if not thresholds:
-                line_sections.append(("数据区", remaining))
-            else:
-                low = [index for index in remaining if float(self.rows[index].get("y", 0)) < thresholds[0]]
-                if low:
-                    line_sections.append((f"低于 {thresholds[0]:g}", low))
-                for lower, upper in zip(thresholds, thresholds[1:]):
-                    middle = [
-                        index for index in remaining
-                        if lower <= float(self.rows[index].get("y", 0)) < upper
-                    ]
-                    if middle:
-                        line_sections.append((f"{lower:g} ~ {upper:g}", middle))
-                high = [index for index in remaining if float(self.rows[index].get("y", 0)) >= thresholds[-1]]
-                if high:
-                    line_sections.append((f"高于 {thresholds[-1]:g}", high))
+        curves = [curve for curve in self.plot.curves if len(curve) >= 2]
+        total_dividers = len(thresholds) + len(curves)
+
+        sections: list[tuple[str, list[int]]] = []
+        if total_dividers == 0:
+            sections.append(("数据区", list(range(len(self.rows)))))
+        elif not curves:
+            # Pure straight-line mode keeps explicit Y-range tooltips.
+            low = [i for i, r in enumerate(self.rows) if float(r.get("y", 0)) < thresholds[0]]
+            if low:
+                sections.append((f"低于 {thresholds[0]:g}", low))
+            for lower, upper in zip(thresholds, thresholds[1:]):
+                middle = [
+                    i for i, r in enumerate(self.rows)
+                    if lower <= float(r.get("y", 0)) < upper
+                ]
+                if middle:
+                    sections.append((f"{lower:g} ~ {upper:g}", middle))
+            high = [i for i, r in enumerate(self.rows) if float(r.get("y", 0)) >= thresholds[-1]]
+            if high:
+                sections.append((f"高于 {thresholds[-1]:g}", high))
+        else:
+            # Unified banding: count how many dividers (lines + curves) lie at or below each point.
+            buckets: dict[int, list[int]] = {}
+            for idx, row in enumerate(self.rows):
+                px = float(row.get("x", 0) or 0)
+                py = float(row.get("y", 0) or 0)
+                band = sum(1 for t in thresholds if py >= t)
+                band += sum(1 for c in curves if py >= evaluate_curve_y(c, px))
+                buckets.setdefault(band, []).append(idx)
+            for band in sorted(buckets):
+                sections.append((f"分割区 {band + 1}", buckets[band]))
 
         numbered_sections: list[tuple[int, list[int]]] = []
-        for offset, (key, indices) in enumerate(lasso_sections):
-            match = re.search(r"(\d+)$", key)
-            sequence = int(match.group(1)) if match else offset + 1
-            display_number = 6 - sequence
-            display = str(display_number)
-            for index in indices:
-                self.rows[index]["category"] = display
-                self.rows[index]["category_key"] = key
-            numbered_sections.append((display_number, indices))
-
-        # Remaining straight-line regions use the numbers below the lasso
-        # categories.  Their high-Y region still receives the largest number.
-        line_start = 6 - self.lasso_count - len(line_sections)
-        for offset, (key, indices) in enumerate(line_sections):
+        # Highest Y band always receives 5, stepping down to 4, 3, 2, 1.
+        line_start = 6 - len(sections)
+        for offset, (key, indices) in enumerate(sections):
             display_number = line_start + offset
             display = str(display_number)
             for index in indices:
@@ -4271,8 +4452,6 @@ class OCRPage(QWidget):
                 self.rows[index]["category_key"] = key
             numbered_sections.append((display_number, indices))
 
-        # Every category is rendered as one continuous block and the table is
-        # always ordered numerically from the smallest category to 5.
         grouped_indices = [
             index
             for _number, indices in sorted(numbered_sections, key=lambda item: item[0])
@@ -4295,8 +4474,10 @@ class OCRPage(QWidget):
         return {
             "rows": rows,
             "thresholds": [float(value) for value in self.plot.thresholds],
-            "lasso_categories": list(self.lasso_categories),
-            "lasso_count": int(self.lasso_count),
+            "curves": [
+                [[float(px), float(py)] for px, py in curve]
+                for curve in self.plot.curves
+            ],
         }
 
     def save_classifier_history(self, notify: bool = True) -> bool:
@@ -4368,11 +4549,18 @@ class OCRPage(QWidget):
             number(value) for value in snapshot.get("thresholds", [])
             if isinstance(value, (int, float, str))
         ]
-        self.lasso_categories = [
-            str(value) for value in snapshot.get("lasso_categories", [])
-        ]
-        self.lasso_count = int(number(snapshot.get("lasso_count"), len(self.lasso_categories)))
-        self.lasso_undo_history.clear()
+        restored_curves: list[list[tuple[float, float]]] = []
+        for raw_curve in snapshot.get("curves", []) or []:
+            if not isinstance(raw_curve, list):
+                continue
+            pts = [
+                (number(pt[0]), number(pt[1]))
+                for pt in raw_curve
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+            ]
+            if len(pts) >= 2:
+                restored_curves.append(pts)
+        self.plot.curves = restored_curves
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.book_name.setText(str(record.get("book_name", "")))
@@ -4387,13 +4575,16 @@ class OCRPage(QWidget):
         self._show_top_notice("success", f"已恢复分类表历史 · {len(self.rows)} 条", 2800)
         self.dataChanged.emit()
 
-    def _capture_classifier_state(self, thresholds: list[float] | None = None,
-                                  redraw_plot: bool = True) -> dict[str, Any]:
+    def _capture_classifier_state(
+        self,
+        thresholds: list[float] | None = None,
+        curves: list[list[tuple[float, float]]] | None = None,
+        redraw_plot: bool = True,
+    ) -> dict[str, Any]:
         return {
             "rows": copy.deepcopy(self.rows),
             "thresholds": list(self.plot.thresholds if thresholds is None else thresholds),
-            "lasso_categories": list(self.lasso_categories),
-            "lasso_count": self.lasso_count,
+            "curves": copy.deepcopy(self.plot.curves if curves is None else curves),
             "category_colors": copy.deepcopy(self.category_colors),
             "_redraw_plot": bool(redraw_plot),
         }
@@ -4401,8 +4592,7 @@ class OCRPage(QWidget):
     def _restore_classifier_state(self, state: dict[str, Any]) -> None:
         self.rows = copy.deepcopy(state.get("rows", []))
         self.plot.thresholds = list(state.get("thresholds", []))
-        self.lasso_categories = list(state.get("lasso_categories", []))
-        self.lasso_count = int(state.get("lasso_count", len(self.lasso_categories)) or 0)
+        self.plot.curves = copy.deepcopy(state.get("curves", []))
         if "category_colors" in state:
             self.category_colors = copy.deepcopy(state["category_colors"])
             self.repository.set("qt_category_colors", self.category_colors)
@@ -5555,7 +5745,7 @@ class OCRPage(QWidget):
         menu.addSeparator()
         menu.addAction("拆分全部 A 组", self.split_group_a)
         menu.addAction("应用空格／清理规则", self.batch_cleanup)
-        menu.addAction("清理直线和圈选分类", self.clear_line_and_lasso_classification)
+        menu.addAction("清理分割线分类", self.clear_divider_classification)
         menu.addAction("恢复到本次解析初始状态", self.reset_to_parsed)
         menu.addSeparator()
         undo_action = menu.addAction("撤销    Ctrl+Z", self.undo)
@@ -5882,15 +6072,17 @@ class OCRPage(QWidget):
         self.statusChanged.emit("done", f"已恢复解析初始状态 · {len(self.rows)} 行")
         self._show_top_notice("success", f"已恢复解析初始状态 · {len(self.rows)} 行", 2400)
 
-    def _snapshot(self, thresholds: list[float] | None = None,
-                  redraw_plot: bool = True) -> None:
-        if (
-            hasattr(self, "notice_undo_button")
-            and self.notice_undo_button.isVisible()
-            and self.lasso_undo_history
-        ):
+    def _snapshot(
+        self,
+        thresholds: list[float] | None = None,
+        curves: list[list[tuple[float, float]]] | None = None,
+        redraw_plot: bool = True,
+    ) -> None:
+        if hasattr(self, "notice_undo_button") and self.notice_undo_button.isVisible():
             self.notice_undo_button.hide()
-        self.undo_stack.append(self._capture_classifier_state(thresholds, redraw_plot))
+        self.undo_stack.append(
+            self._capture_classifier_state(thresholds, curves, redraw_plot)
+        )
         if len(self.undo_stack) > 30:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
@@ -5903,39 +6095,9 @@ class OCRPage(QWidget):
         current_state = self._capture_classifier_state(
             redraw_plot=bool(target_state.get("_redraw_plot", True))
         )
-        lasso_record_index = next(
-            (
-                index for index in range(len(self.lasso_undo_history) - 1, -1, -1)
-                if self.lasso_undo_history[index].get("after_state") == current_state
-            ),
-            -1,
-        )
-        lasso_record = self.lasso_undo_history[lasso_record_index] if lasso_record_index >= 0 else None
         self.redo_stack.append(current_state)
         self._restore_classifier_state(self.undo_stack.pop())
-        if lasso_record is not None:
-            self.lasso_undo_history.pop(lasso_record_index)
-            message = (
-                f"已撤销{lasso_record['category']}，恢复 {lasso_record['count']} 条数据。"
-            )
-            self._show_top_notice("success", message, 3800)
-            self.statusChanged.emit("done", message.rstrip("。"))
-        else:
-            self._show_top_notice("info", "已撤销上一步分类操作。", 2600)
-
-    def undo_last_lasso(self) -> None:
-        if not self.lasso_undo_history:
-            self._show_top_notice("warning", "当前没有可撤销的圈选操作。", 2600)
-            return
-        record = self.lasso_undo_history[-1]
-        current_state = self._capture_classifier_state()
-        if record.get("after_state") != current_state:
-            self.notice_undo_button.hide()
-            self._show_top_notice(
-                "warning", "圈选后已有其他分类操作，请使用普通撤销逐步返回。", 3200
-            )
-            return
-        self.undo()
+        self._show_top_notice("info", "已撤销上一步分类操作。", 2600)
 
     def redo(self) -> None:
         if not self.redo_stack:
@@ -6257,68 +6419,37 @@ class OCRPage(QWidget):
         self.statusChanged.emit("done", message)
         self._show_top_notice("success", message, 2000)
 
-    def classify_thresholds(self, thresholds: list[float], previous: list[float] | None = None) -> None:
+    def classify_dividers(
+        self,
+        thresholds: list[float],
+        curves: list[list[tuple[float, float]]],
+        prev_thresholds: list[float] | None = None,
+        prev_curves: list[list[tuple[float, float]]] | None = None,
+    ) -> None:
         if not self.rows:
             return
-        self._snapshot(previous)
+        self._snapshot(prev_thresholds, prev_curves)
         self.plot.thresholds = sorted(float(value) for value in thresholds)
-        # A threshold changes only category assignments.  Keep the existing
-        # row/cell widgets intact and update the affected values in place.
+        self.plot.curves = copy.deepcopy(curves)
+        # Dividers change only category assignments; keep existing table widgets intact.
         self._apply_classification_rules(reorder=False)
         self._sync_table_classifications()
         self._sort_table_by_category()
         self.plot.sync_row_styles(self.rows, self.category_colors)
+        total_dividers = len(self.plot.thresholds) + len(self.plot.curves)
         y_values = [float(row.get("y", 0) or 0) for row in self.rows]
         categories = list(dict.fromkeys(str(row.get("category", "5")) for row in self.rows))
-        if len(set(y_values)) <= 1:
+        if len(set(y_values)) <= 1 and not self.plot.curves:
             coordinate = f"Y={y_values[0]:g}" if y_values else "无坐标"
             self.statusChanged.emit(
                 "error", f"无法按线分区：全部文字坐标相同（{coordinate}）"
             )
-        elif len(categories) <= 1 and thresholds:
+        elif len(categories) <= 1 and total_dividers:
             self.statusChanged.emit("done", "分割线未穿过文字坐标范围，当前仍为分类 5")
         else:
             self.statusChanged.emit(
-                "done", f"已按 {len(thresholds)} 条分割线生成 {len(categories)} 个有效分类"
+                "done", f"已按 {total_dividers} 条分割线生成 {len(categories)} 个有效分类"
             )
-
-    def classify_lasso(self, indices: list[int]) -> None:
-        if not indices:
-            self._show_top_notice("warning", "圈选区域内没有文字，请扩大圈选范围后重试。")
-            self.statusChanged.emit("done", "圈选未命中文字")
-            return
-        self._snapshot()
-        self.lasso_count += 1
-        category = f"圈选提取 {self.lasso_count}"
-        ordered = sorted(indices, key=lambda index: (-self.rows[index]["x"], self.rows[index]["y"]))
-        for index in ordered:
-            self.rows[index]["category_key"] = category
-        self.lasso_categories.insert(0, category)
-        # Keep the lasso selection order together at the front, matching the
-        # legacy classifier's extraction behavior.
-        selected = [self.rows[index] for index in ordered]
-        selected_ids = set(indices)
-        remainder = [row for index, row in enumerate(self.rows) if index not in selected_ids]
-        self.rows = selected + remainder
-        self._apply_classification_rules()
-        self._populate_results()
-        selected_rows = [
-            index for index, row in enumerate(self.rows)
-            if str(row.get("category_key", "")) == category
-        ]
-        self._select_rows(selected_rows)
-        display_categories = list(dict.fromkeys(str(row.get("category", "")) for row in selected))
-        display_text = "、".join(value for value in display_categories if value) or "未分类"
-        self.lasso_undo_history.append({
-            "category": category,
-            "count": len(selected),
-            "after_state": self._capture_classifier_state(),
-        })
-        if len(self.lasso_undo_history) > 30:
-            self.lasso_undo_history.pop(0)
-        message = f"圈选完成：{category}，共 {len(selected)} 条，已归入分类 {display_text}。"
-        self._show_top_notice("success", message, undo_available=True)
-        self.statusChanged.emit("done", f"{category} · {len(selected)} 条 · 分类 {display_text}")
 
     def _run_split_group_a(self) -> int:
         targets = sum(row.get("group") == "A" and len(str(row.get("label", ""))) > 2 for row in self.rows)
@@ -6359,16 +6490,14 @@ class OCRPage(QWidget):
         for row in self.rows:
             original = str(row.get("label", ""))
             label = original
-            is_lasso = str(row.get("category_key", "")).startswith("圈选提取")
             for rule in replacements:
                 if isinstance(rule, dict) and rule.get("find"):
                     label = label.replace(str(rule["find"]), str(rule.get("replace", "")))
-            if not is_lasso:
-                for token in tokens:
-                    label = label.replace(token, f"{token[0]} {token[1]}")
-                for value in filters:
-                    label = label.replace(value, "")
-                label = re.sub(r"\s+", " ", label).strip()
+            for token in tokens:
+                label = label.replace(token, f"{token[0]} {token[1]}")
+            for value in filters:
+                label = label.replace(value, "")
+            label = re.sub(r"\s+", " ", label).strip()
             if label != original:
                 changed += 1
                 changed_row_ids.add(id(row))
