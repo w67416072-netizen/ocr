@@ -5,7 +5,7 @@ Run with: ``python ocr_qt.py``
 OCR API calls and ``ocr_data.json`` persistence are provided by the standalone
 ``qt_backend.py`` module.
 """
-#测试1240
+#测试124004568
 from __future__ import annotations
 
 import os
@@ -3385,11 +3385,15 @@ class OCRPage(QWidget):
         merge.clicked.connect(self.merge_rows)
         organize = QToolButton()
         organize.setText("规整")
-        organize.setToolTip("执行规则整理并拆分 A 组；点击右侧箭头可单独执行")
+        organize.setToolTip("执行规则整理并拆分 A 组；点击右侧箭头可单独执行更多整理操作")
         organize.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         organize_menu = QMenu(self)
         organize_menu.addAction("仅整理（替换/空格/清理）", self.batch_cleanup)
         organize_menu.addAction("仅拆分 A 组", self.split_group_a)
+        organize_menu.addAction("仅按 Y 调换 A 上方 B/C", self.swap_b_before_a_to_c)
+        organize_menu.addAction("仅 C 下 B→C（按下一条开头字）", self.convert_b_below_c_by_prefix)
+        organize_menu.addAction("仅按 A 底边划分 B/C（y+height）", self.classify_bc_by_a_bottom)
+        organize_menu.addAction("仅按 X 从大到小重排（A 组 +k×height）", self.sort_rows_by_x_desc_with_a_offset)
         organize.setMenu(organize_menu)
         organize.clicked.connect(self.organize_rows)
         classifier_history = QPushButton("历史")
@@ -5744,6 +5748,10 @@ class OCRPage(QWidget):
         category_menu.addAction("更改当前分类颜色…", self.change_selected_category_color)
         menu.addSeparator()
         menu.addAction("拆分全部 A 组", self.split_group_a)
+        menu.addAction("按 Y 调换 A 上方 B/C", self.swap_b_before_a_to_c)
+        menu.addAction("C 下 B→C（按下一条开头字）", self.convert_b_below_c_by_prefix)
+        menu.addAction("按 A 底边划分 B/C（y+height）", self.classify_bc_by_a_bottom)
+        menu.addAction("按 X 从大到小重排（A 组 +k×height）", self.sort_rows_by_x_desc_with_a_offset)
         menu.addAction("应用空格／清理规则", self.batch_cleanup)
         menu.addAction("清理分割线分类", self.clear_divider_classification)
         menu.addAction("恢复到本次解析初始状态", self.reset_to_parsed)
@@ -6549,6 +6557,288 @@ class OCRPage(QWidget):
         message = f"规整完成：整理修改 {changed} 条、移除空白 {removed} 条，拆分 {split_targets} 个 A 组"
         self.statusChanged.emit("done", message)
         self._show_top_notice("success", message, 3200)
+
+    def _swap_bc_max_chars(self) -> int:
+        try:
+            value = int(self.repository.get("swap_bc_max_chars", 6) or 6)
+        except (TypeError, ValueError):
+            value = 6
+        return max(1, value)
+
+    def _can_swap_prev_with_a(
+        self, previous: dict[str, Any], current: dict[str, Any], max_chars: int
+    ) -> bool:
+        prev_group = str(previous.get("group", ""))
+        if str(current.get("group", "")) != "A" or prev_group not in {"B", "C"}:
+            return False
+        if str(current.get("category", "")) != str(previous.get("category", "")):
+            return False
+        _, prev_label = self._split_blank_line_markers(str(previous.get("label", "")))
+        if len(re.sub(r"\s+", "", prev_label)) >= max_chars:
+            return False
+        return float(current.get("y", 0) or 0) < float(previous.get("y", 0) or 0)
+
+    def _run_swap_b_before_a_to_c(self) -> tuple[int, int]:
+        """Swap an A-group row with the preceding same-category B/C row if A.y < prev.y and len(prev) < X.
+
+        B-group rows are converted to C-group; C-group rows keep their group unchanged.
+        Returns (total_swapped, b_to_c_count).
+        """
+        max_chars = self._swap_bc_max_chars()
+        swapped = 0
+        b_to_c = 0
+        moved_ids: set[int] = set()
+        for index in range(1, len(self.rows)):
+            current = self.rows[index]
+            previous = self.rows[index - 1]
+            if id(previous) in moved_ids:
+                continue
+            if self._can_swap_prev_with_a(previous, current, max_chars):
+                if str(previous.get("group", "")) == "B":
+                    previous["group"] = "C"
+                    b_to_c += 1
+                self.rows[index - 1], self.rows[index] = current, previous
+                moved_ids.add(id(previous))
+                swapped += 1
+        return swapped, b_to_c
+
+    def _c_below_b_prefixes(self) -> list[str]:
+        raw = str(self.repository.get("c_below_b_prefixes", "") or "").strip()
+        if not raw:
+            return []
+        return [token for token in re.split(r"[|,\s，、;；]+", raw) if token]
+
+    def _can_convert_b_below_c(
+        self,
+        previous: dict[str, Any],
+        current: dict[str, Any],
+        following: dict[str, Any],
+        prefixes: list[str],
+    ) -> bool:
+        if not prefixes:
+            return False
+        category = str(current.get("category", ""))
+        if (
+            str(previous.get("group", "")) != "C"
+            or str(current.get("group", "")) != "B"
+            or str(previous.get("category", "")) != category
+            or str(following.get("category", "")) != category
+        ):
+            return False
+        _, next_label = self._split_blank_line_markers(str(following.get("label", "")))
+        stripped = next_label.strip()
+        return any(stripped.startswith(prefix) for prefix in prefixes)
+
+    def _run_convert_b_below_c_by_prefix(self) -> int:
+        """Convert a same-category B-group row below a C-group row to C if the following row starts with X."""
+        prefixes = self._c_below_b_prefixes()
+        if not prefixes or len(self.rows) < 3:
+            return 0
+        converted = 0
+        for index in range(1, len(self.rows) - 1):
+            if self._can_convert_b_below_c(
+                self.rows[index - 1], self.rows[index], self.rows[index + 1], prefixes
+            ):
+                self.rows[index]["group"] = "C"
+                converted += 1
+        return converted
+
+    def swap_b_before_a_to_c(self) -> None:
+        if len(self.rows) < 2:
+            return
+        max_chars = self._swap_bc_max_chars()
+        has_swap = any(
+            self._can_swap_prev_with_a(self.rows[i - 1], self.rows[i], max_chars)
+            for i in range(1, len(self.rows))
+        )
+        if not has_swap:
+            self._show_top_notice(
+                "info", f"按 Y 调换：没有满足条件的条目（同分类且字数 < {max_chars}）", 2600
+            )
+            return
+        self._snapshot(redraw_plot=False)
+        swapped, b_to_c = self._run_swap_b_before_a_to_c()
+        self._populate_results(redraw_plot=False)
+        c_kept = swapped - b_to_c
+        details = []
+        if b_to_c:
+            details.append(f"{b_to_c} 条 B 组改为 C 组")
+        if c_kept:
+            details.append(f"{c_kept} 条 C 组保持不变")
+        message = f"按 Y 调换完成：共调换 {swapped} 处（{'，'.join(details)}）"
+        self.statusChanged.emit("done", message)
+        self._show_top_notice("success", message, 2800)
+
+    def convert_b_below_c_by_prefix(self) -> None:
+        if len(self.rows) < 3:
+            return
+        prefixes = self._c_below_b_prefixes()
+        if not prefixes:
+            self._show_top_notice(
+                "info", "请先在「设置 → 应用设置」中填写「C 下 B→C 下一条开头字」", 3000
+            )
+            return
+        has_prefix = any(
+            self._can_convert_b_below_c(
+                self.rows[i - 1], self.rows[i], self.rows[i + 1], prefixes
+            )
+            for i in range(1, len(self.rows) - 1)
+        )
+        if not has_prefix:
+            self._show_top_notice(
+                "info", f"C 下转 C：没有满足条件的 B 组条目（下一条开头字：{'、'.join(prefixes)}）", 2600
+            )
+            return
+        self._snapshot(redraw_plot=False)
+        converted = self._run_convert_b_below_c_by_prefix()
+        self._populate_results(redraw_plot=False)
+        message = f"C 下转 C 完成：已将 {converted} 条 B 组改为 C 组"
+        self.statusChanged.emit("done", message)
+        self._show_top_notice("success", message, 2800)
+
+    def _run_classify_bc_by_a_bottom(self) -> tuple[int, int]:
+        """Within each category, classify B/C rows below an A row using row.y vs (A.y + A.height).
+
+        row.y > A.y + A.height -> C; row.y < A.y + A.height -> B; D rows are untouched.
+        Returns (b_to_c_count, c_to_b_count).
+        """
+        b_to_c = 0
+        c_to_b = 0
+        current_category: str | None = None
+        current_a_bottom: float | None = None
+        for row in self.rows:
+            category = str(row.get("category", ""))
+            if category != current_category:
+                current_category = category
+                current_a_bottom = None
+            group = str(row.get("group", ""))
+            if group == "A":
+                current_a_bottom = (
+                    float(row.get("y", 0) or 0) + float(row.get("height", 0) or 0)
+                )
+                continue
+            if current_a_bottom is None or group not in {"B", "C"}:
+                continue
+            row_y = float(row.get("y", 0) or 0)
+            if row_y > current_a_bottom and group != "C":
+                row["group"] = "C"
+                b_to_c += 1
+            elif row_y < current_a_bottom and group != "B":
+                row["group"] = "B"
+                c_to_b += 1
+        return b_to_c, c_to_b
+
+    def classify_bc_by_a_bottom(self) -> None:
+        if len(self.rows) < 2:
+            return
+        # Dry-check whether any row will change before taking an undo snapshot.
+        current_category: str | None = None
+        current_a_bottom: float | None = None
+        will_change = False
+        for row in self.rows:
+            category = str(row.get("category", ""))
+            if category != current_category:
+                current_category = category
+                current_a_bottom = None
+            group = str(row.get("group", ""))
+            if group == "A":
+                current_a_bottom = (
+                    float(row.get("y", 0) or 0) + float(row.get("height", 0) or 0)
+                )
+                continue
+            if current_a_bottom is None or group not in {"B", "C"}:
+                continue
+            row_y = float(row.get("y", 0) or 0)
+            if (row_y > current_a_bottom and group != "C") or (
+                row_y < current_a_bottom and group != "B"
+            ):
+                will_change = True
+                break
+        if not will_change:
+            self._show_top_notice("info", "按 A 底边划分：没有需要改组的 B/C 条目", 2600)
+            return
+        self._snapshot(redraw_plot=False)
+        b_to_c, c_to_b = self._run_classify_bc_by_a_bottom()
+        self._populate_results(redraw_plot=False)
+        details = []
+        if b_to_c:
+            details.append(f"{b_to_c} 条 B→C")
+        if c_to_b:
+            details.append(f"{c_to_b} 条 C→B")
+        message = f"按 A 底边划分完成：{'，'.join(details)}"
+        self.statusChanged.emit("done", message)
+        self._show_top_notice("success", message, 2800)
+
+    def _a_sort_x_height_factor(self) -> float:
+        try:
+            value = float(self.repository.get("a_sort_x_height_factor", 0.5))
+        except (TypeError, ValueError):
+            value = 0.5
+        return max(0.0, min(1.0, value))
+
+    def _run_sort_rows_by_x_desc_with_a_offset(self) -> tuple[bool, float]:
+        """Sort rows within each category by effective X descending (A rows use x + factor * height)."""
+        factor = self._a_sort_x_height_factor()
+        if len(self.rows) < 2:
+            return False, factor
+
+        def sort_key(row: dict[str, Any]) -> tuple[float, float]:
+            px = float(row.get("x", 0) or 0)
+            py = float(row.get("y", 0) or 0)
+            if str(row.get("group", "")) == "A":
+                px += factor * float(row.get("height", 0) or 0)
+            return (-px, py)
+
+        # Preserve existing category block order; sort only within each contiguous category block.
+        reordered: list[dict[str, Any]] = []
+        block_start = 0
+        while block_start < len(self.rows):
+            cat = str(self.rows[block_start].get("category", ""))
+            block_end = block_start + 1
+            while block_end < len(self.rows) and str(self.rows[block_end].get("category", "")) == cat:
+                block_end += 1
+            reordered.extend(sorted(self.rows[block_start:block_end], key=sort_key))
+            block_start = block_end
+
+        changed = [id(r) for r in reordered] != [id(r) for r in self.rows]
+        if changed:
+            self.rows = reordered
+        return changed, factor
+
+    def sort_rows_by_x_desc_with_a_offset(self) -> None:
+        if len(self.rows) < 2:
+            return
+        before_ids = [id(r) for r in self.rows]
+        factor = self._a_sort_x_height_factor()
+
+        def sort_key(row: dict[str, Any]) -> tuple[float, float]:
+            px = float(row.get("x", 0) or 0)
+            py = float(row.get("y", 0) or 0)
+            if str(row.get("group", "")) == "A":
+                px += factor * float(row.get("height", 0) or 0)
+            return (-px, py)
+
+        preview_ids: list[int] = []
+        block_start = 0
+        while block_start < len(self.rows):
+            cat = str(self.rows[block_start].get("category", ""))
+            block_end = block_start + 1
+            while block_end < len(self.rows) and str(self.rows[block_end].get("category", "")) == cat:
+                block_end += 1
+            preview_ids.extend(id(r) for r in sorted(self.rows[block_start:block_end], key=sort_key))
+            block_start = block_end
+
+        if preview_ids == before_ids:
+            self._show_top_notice(
+                "info", f"按 X 重排：当前顺序已符合规则（A 组偏移 +{factor:g}×height）", 2600
+            )
+            return
+        self._snapshot(redraw_plot=False)
+        self._run_sort_rows_by_x_desc_with_a_offset()
+        self._populate_results(redraw_plot=False)
+        message = f"按 X 从大到小重排完成（A 组偏移 +{factor:g}×height）"
+        self.statusChanged.emit("done", message)
+        self._show_top_notice("success", message, 2800)
 
     def _report_export_filename(self, suffix: str) -> str:
         book_name = self.book_name.text().strip() or "未命名书籍"
@@ -9500,6 +9790,36 @@ class SettingsDialog(QDialog):
         report_format_index = self.report_format.findData(current_report_format)
         self.report_format.setCurrentIndex(report_format_index if report_format_index >= 0 else 0)
         form.addRow("文本报告展示格式", self.report_format)
+        self.swap_bc_max_chars = QSpinBox()
+        self.swap_bc_max_chars.setRange(1, 100)
+        self.swap_bc_max_chars.setValue(
+            max(1, int(repository.get("swap_bc_max_chars", 6) or 6))
+        )
+        self.swap_bc_max_chars.setToolTip(
+            "按 Y 调换 A 上方 B/C 组时，仅当该 B/C 组字数严格小于此值才调换位置并改组"
+        )
+        form.addRow("调换 B/C 组字数上限（小于）", self.swap_bc_max_chars)
+        self.c_below_b_prefixes = QLineEdit(
+            str(repository.get("c_below_b_prefixes", "") or "")
+        )
+        self.c_below_b_prefixes.setPlaceholderText("多个开头字可用逗号、顿号或空格分隔，留空不启用")
+        self.c_below_b_prefixes.setToolTip(
+            "同分类中，若 C 组紧邻下方为 B 组，且该 B 组的下一条目开头匹配此处设置的字/词，则将该 B 组改为 C 组"
+        )
+        form.addRow("C 下 B→C 下一条开头字", self.c_below_b_prefixes)
+        self.a_sort_x_height_factor = QDoubleSpinBox()
+        self.a_sort_x_height_factor.setRange(0.0, 1.0)
+        self.a_sort_x_height_factor.setSingleStep(0.1)
+        self.a_sort_x_height_factor.setDecimals(2)
+        try:
+            factor_val = float(repository.get("a_sort_x_height_factor", 0.5))
+        except (TypeError, ValueError):
+            factor_val = 0.5
+        self.a_sort_x_height_factor.setValue(max(0.0, min(1.0, factor_val)))
+        self.a_sort_x_height_factor.setToolTip(
+            "同分类按 X 从大到小排序时，A 组临时使用 x + 系数 × height 参与排序（不改动原坐标），便于 A 组排在 C 组前面"
+        )
+        form.addRow("A 组排序 X 偏移（×height）", self.a_sort_x_height_factor)
         app_section.add_layout(form)
         limit_section = CollapsibleSection("每日识别限制", expanded=True)
         layout.addWidget(limit_section)
@@ -9591,6 +9911,9 @@ class SettingsDialog(QDialog):
             "excel_export_format", str(self.excel_export_format.currentData() or "grouped")
         )
         self.repository.set("report_format", str(self.report_format.currentData() or "legacy"))
+        self.repository.set("swap_bc_max_chars", self.swap_bc_max_chars.value())
+        self.repository.set("c_below_b_prefixes", self.c_below_b_prefixes.text().strip())
+        self.repository.set("a_sort_x_height_factor", round(self.a_sort_x_height_factor.value(), 2))
         if getattr(self, "daily_limit_unlocked", False):
             limits = self.repository.get("daily_ocr_limits", {}) or {}
             limits = dict(limits) if isinstance(limits, dict) else {}
