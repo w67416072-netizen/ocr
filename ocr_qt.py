@@ -3393,9 +3393,17 @@ class OCRPage(QWidget):
         organize_menu.addAction("仅按 Y 调换 A 上方 B/C", self.swap_b_before_a_to_c)
         organize_menu.addAction("仅 C 下 B→C（按下一条开头字）", self.convert_b_below_c_by_prefix)
         organize_menu.addAction("仅按 A 底边划分 B/C（y+height）", self.classify_bc_by_a_bottom)
-        organize_menu.addAction("仅按 X 从大到小重排（A 组 +k×height）", self.sort_rows_by_x_desc_with_a_offset)
         organize.setMenu(organize_menu)
         organize.clicked.connect(self.organize_rows)
+        assign_c = QToolButton()
+        assign_c.setText("归C")
+        assign_c.setToolTip("依次执行：按 X 从大到小重排（A 组 +k×height）→ A 后两条短 B→C；点击右侧箭头可单独执行")
+        assign_c.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        assign_c_menu = QMenu(self)
+        assign_c_menu.addAction("仅按 X 从大到小重排（A 组 +k×height）", self.sort_rows_by_x_desc_with_a_offset)
+        assign_c_menu.addAction("仅 A 后两条短 B→C（按字数上限）", self.convert_short_b_after_a_to_c)
+        assign_c.setMenu(assign_c_menu)
+        assign_c.clicked.connect(self.organize_c_group)
         classifier_history = QPushButton("历史")
         classifier_history.clicked.connect(self.show_classifier_history)
         toolbar.addWidget(undo)
@@ -3405,6 +3413,7 @@ class OCRPage(QWidget):
         toolbar.addWidget(down)
         toolbar.addWidget(merge)
         toolbar.addWidget(organize)
+        toolbar.addWidget(assign_c)
         toolbar.addWidget(classifier_history)
         toolbar.addStretch()
         toolbar.addWidget(verify)
@@ -5047,21 +5056,23 @@ class OCRPage(QWidget):
         self.report.setPlainText(output)
 
     def _grouped_report_text(self) -> str:
-        """Build an editable Markdown table for the grouped report."""
+        """Build an editable Markdown table for the grouped report, preserving ~ blank lines."""
         grouped_rows: list[dict[str, Any]] = []
         current = {
             "辈分": "", "A组": "", "B组": [], "C组": [], "D组": [],
         }
         for row in self.rows:
-            _marker_count, name = self._split_blank_line_markers(str(row.get("label", "")))
+            marker_count, name = self._split_blank_line_markers(str(row.get("label", "")))
             group = str(row.get("group", "B"))
             if group == "A":
                 if current["A组"]:
                     grouped_rows.append(current)
                     current = {"辈分": "", "A组": "", "B组": [], "C组": [], "D组": []}
                 current["辈分"] = str(row.get("category", ""))
-                current["A组"] = name
+                current["A组"] = ("<br>" * marker_count) + name
             elif group in {"B", "C", "D"}:
+                if marker_count:
+                    current[f"{group}组"].extend([""] * marker_count)
                 current[f"{group}组"].append(name)
 
         if current["A组"] or current["B组"] or current["C组"] or current["D组"]:
@@ -5072,20 +5083,13 @@ class OCRPage(QWidget):
             "| :--- | :--- | :--- | :--- | :--- |",
         ]
         for grouped_row in grouped_rows:
-            line_count = max(
-                1,
-                len(grouped_row["C组"]),
-                len(grouped_row["B组"]),
-                len(grouped_row["D组"]),
-            )
-            for index in range(line_count):
-                lines.append(self._format_markdown_row([
-                    grouped_row["辈分"] if index == 0 else "",
-                    grouped_row["A组"] if index == 0 else "",
-                    grouped_row["C组"][index] if index < len(grouped_row["C组"]) else "",
-                    grouped_row["B组"][index] if index < len(grouped_row["B组"]) else "",
-                    grouped_row["D组"][index] if index < len(grouped_row["D组"]) else "",
-                ]))
+            lines.append(self._format_markdown_row([
+                grouped_row["辈分"],
+                grouped_row["A组"],
+                "<br>".join(grouped_row["C组"]),
+                "<br>".join(grouped_row["B组"]),
+                "<br>".join(grouped_row["D组"]),
+            ]))
         return "\n".join(lines)
 
     def _report_source_text(self) -> str:
@@ -5115,8 +5119,11 @@ class OCRPage(QWidget):
                                 if block.position() + block.length() >= end:
                                     break
                                 block = block.next()
-                            value = "\n".join(block_text).replace("\u2028", "\n").replace("\u2029", "\n").strip()
-                        value = re.sub(r"\s*\n\s*", "<br>", value)
+                            raw_cell = "\n".join(block_text).replace("\u2028", "\n").replace("\u2029", "\n")
+                            cell_lines = [part.strip() for part in raw_cell.split("\n")]
+                            while cell_lines and not cell_lines[-1]:
+                                cell_lines.pop()
+                            value = "<br>".join(cell_lines)
                         values.append(value)
                         span = max(1, cell.columnSpan())
                         values.extend([""] * min(span - 1, 5 - len(values)))
@@ -5180,7 +5187,7 @@ class OCRPage(QWidget):
         for values in records:
             cells_html: list[str] = []
             for column, value in enumerate(values):
-                parts = cls._split_markdown_names(value)
+                parts = cls._split_markdown_lines(value)
                 content = "<br>".join(html_escape(part) for part in parts)
                 # B 组需要左上对齐；D 组只取消水平居中，继续保持垂直居中。
                 if column == 3:
@@ -5344,14 +5351,18 @@ class OCRPage(QWidget):
         patched = False
         if 0 <= record_index < len(updated_records):
             updated_record = updated_records[record_index]
-            target_names = [
-                self._split_blank_line_markers(str(self.rows[idx].get("label", "")))[1]
-                for idx in updated_record[target_group]
-            ]
-            b_names = [
-                self._split_blank_line_markers(str(self.rows[idx].get("label", "")))[1]
-                for idx in updated_record["B"]
-            ]
+            target_names: list[str] = []
+            for idx in updated_record[target_group]:
+                mc, nm = self._split_blank_line_markers(str(self.rows[idx].get("label", "")))
+                if mc:
+                    target_names.extend([""] * mc)
+                target_names.append(nm)
+            b_names: list[str] = []
+            for idx in updated_record["B"]:
+                mc, nm = self._split_blank_line_markers(str(self.rows[idx].get("label", "")))
+                if mc:
+                    b_names.extend([""] * mc)
+                b_names.append(nm)
             patched = self._update_grouped_report_row_cells(
                 record_index,
                 ((target_col, target_names), (3, b_names)),
@@ -5408,6 +5419,16 @@ class OCRPage(QWidget):
     @staticmethod
     def _split_markdown_names(value: str) -> list[str]:
         return [part.strip() for part in re.split(r"<br\s*/?>", value, flags=re.IGNORECASE) if part.strip()]
+
+    @staticmethod
+    def _split_markdown_lines(value: str) -> list[str]:
+        """Split a Markdown table cell on <br> while preserving intentional blank lines."""
+        if not str(value or "").strip():
+            return []
+        lines = [part.strip() for part in re.split(r"<br\s*/?>", str(value), flags=re.IGNORECASE)]
+        while lines and not lines[-1]:
+            lines.pop()
+        return lines
 
     @staticmethod
     def _split_blank_line_markers(label: str) -> tuple[int, str]:
@@ -5668,13 +5689,18 @@ class OCRPage(QWidget):
                 if category:
                     current_category = category
                 for group, cell in zip(("A", "C", "B", "D"), parts[1:5]):
-                    for name in self._split_markdown_names(cell):
+                    pending_blanks = 0
+                    for part in self._split_markdown_lines(cell):
+                        if not part:
+                            pending_blanks += 1
+                            continue
                         entries.append({
                             "category": current_category or "未分类",
-                            "name": name,
+                            "name": part,
                             "group": group,
-                            "blank_lines_before": 0,
+                            "blank_lines_before": pending_blanks,
                         })
+                        pending_blanks = 0
                 continue
             if raw_line.strip() == "辈分\tA组\tB组\tC组\tD组":
                 continue
@@ -5751,7 +5777,9 @@ class OCRPage(QWidget):
         menu.addAction("按 Y 调换 A 上方 B/C", self.swap_b_before_a_to_c)
         menu.addAction("C 下 B→C（按下一条开头字）", self.convert_b_below_c_by_prefix)
         menu.addAction("按 A 底边划分 B/C（y+height）", self.classify_bc_by_a_bottom)
+        menu.addAction("归C（X 重排 + A 后短 B→C）", self.organize_c_group)
         menu.addAction("按 X 从大到小重排（A 组 +k×height）", self.sort_rows_by_x_desc_with_a_offset)
+        menu.addAction("A 后两条短 B→C（按字数上限）", self.convert_short_b_after_a_to_c)
         menu.addAction("应用空格／清理规则", self.batch_cleanup)
         menu.addAction("清理分割线分类", self.clear_divider_classification)
         menu.addAction("恢复到本次解析初始状态", self.reset_to_parsed)
@@ -6840,6 +6868,85 @@ class OCRPage(QWidget):
         self.statusChanged.emit("done", message)
         self._show_top_notice("success", message, 2800)
 
+    def _short_b_after_a_indices(self, max_chars: int) -> list[int]:
+        """Find indices of B rows at +1 and +2 after an A row (same category, no intervening A) with len < max_chars."""
+        targets: list[int] = []
+        seen: set[int] = set()
+        total = len(self.rows)
+        for index, row in enumerate(self.rows):
+            if str(row.get("group", "")) != "A":
+                continue
+            category = str(row.get("category", ""))
+            for offset in (1, 2):
+                next_idx = index + offset
+                if next_idx >= total:
+                    break
+                candidate = self.rows[next_idx]
+                if str(candidate.get("category", "")) != category:
+                    break
+                cand_group = str(candidate.get("group", ""))
+                if cand_group == "A":
+                    break
+                if cand_group == "B" and next_idx not in seen:
+                    _, label = self._split_blank_line_markers(str(candidate.get("label", "")))
+                    if len(re.sub(r"\s+", "", label)) < max_chars:
+                        targets.append(next_idx)
+                        seen.add(next_idx)
+        return targets
+
+    def _run_convert_short_b_after_a_to_c(self) -> int:
+        max_chars = self._swap_bc_max_chars()
+        targets = self._short_b_after_a_indices(max_chars)
+        for idx in targets:
+            self.rows[idx]["group"] = "C"
+        return len(targets)
+
+    def convert_short_b_after_a_to_c(self) -> None:
+        if len(self.rows) < 2:
+            return
+        max_chars = self._swap_bc_max_chars()
+        if not self._short_b_after_a_indices(max_chars):
+            self._show_top_notice(
+                "info", f"A 后短 B 转 C：没有满足条件的条目（同分类且字数 < {max_chars}）", 2600
+            )
+            return
+        self._snapshot(redraw_plot=False)
+        converted = self._run_convert_short_b_after_a_to_c()
+        self._populate_results(redraw_plot=False)
+        message = f"A 后短 B 转 C 完成：已将 {converted} 条 B 组改为 C 组（字数 < {max_chars}）"
+        self.statusChanged.emit("done", message)
+        self._show_top_notice("success", message, 2800)
+
+    def organize_c_group(self) -> None:
+        if len(self.rows) < 2:
+            return
+        max_chars = self._swap_bc_max_chars()
+        previous_state = self._capture_classifier_state(redraw_plot=False)
+        reordered, factor = self._run_sort_rows_by_x_desc_with_a_offset()
+        converted = self._run_convert_short_b_after_a_to_c()
+        if not reordered and not converted:
+            self._show_top_notice(
+                "info",
+                f"归C：当前顺序与分组已满足条件（偏移 +{factor:g}×height，字数 < {max_chars}）",
+                2600,
+            )
+            return
+        if hasattr(self, "notice_undo_button") and self.notice_undo_button.isVisible():
+            self.notice_undo_button.hide()
+        self.undo_stack.append(previous_state)
+        if len(self.undo_stack) > 30:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+        self._populate_results(redraw_plot=False)
+        parts: list[str] = []
+        if reordered:
+            parts.append(f"X 重排（A 组 +{factor:g}×height）")
+        if converted:
+            parts.append(f"将 {converted} 条短 B 组改为 C 组（字数 < {max_chars}）")
+        message = "归C 完成：" + "，".join(parts)
+        self.statusChanged.emit("done", message)
+        self._show_top_notice("success", message, 2800)
+
     def _report_export_filename(self, suffix: str) -> str:
         book_name = self.book_name.text().strip() or "未命名书籍"
         safe_book_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", book_name).rstrip(". ")
@@ -7066,10 +7173,16 @@ class OCRPage(QWidget):
         current_row = {
             "辈分": "", "t1(A组)": "", "t2(C组)": "", "t3(B组)": "", "d(D组)": "",
         }
+        def _append_cell(existing: str, text_value: str, blanks: int) -> str:
+            if existing:
+                return existing + ("\n" * (blanks + 1)) + text_value
+            return ("\n" * blanks) + text_value
+
         for entry in entries:
             group = str(entry.get("group", ""))
             name = str(entry.get("name", ""))
             category = str(entry.get("category", ""))
+            blanks = max(0, int(entry.get("blank_lines_before", 0) or 0))
             if group == "A":
                 # The first A group claims any preceding C/B/D values, matching the export layout.
                 if current_row["t1(A组)"]:
@@ -7078,19 +7191,13 @@ class OCRPage(QWidget):
                         "辈分": "", "t1(A组)": "", "t2(C组)": "", "t3(B组)": "", "d(D组)": "",
                     }
                 current_row["辈分"] = category
-                current_row["t1(A组)"] = name
+                current_row["t1(A组)"] = ("\n" * blanks) + name
             elif group == "C":
-                current_row["t2(C组)"] = "\n".join(
-                    value for value in (current_row["t2(C组)"], name) if value
-                )
+                current_row["t2(C组)"] = _append_cell(current_row["t2(C组)"], name, blanks)
             elif group == "B":
-                current_row["t3(B组)"] = "\n".join(
-                    value for value in (current_row["t3(B组)"], name) if value
-                )
+                current_row["t3(B组)"] = _append_cell(current_row["t3(B组)"], name, blanks)
             elif group == "D":
-                current_row["d(D组)"] = "\n".join(
-                    value for value in (current_row["d(D组)"], name) if value
-                )
+                current_row["d(D组)"] = _append_cell(current_row["d(D组)"], name, blanks)
         if any(current_row.values()):
             grouped_rows.append(current_row.copy())
         return grouped_rows
