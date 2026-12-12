@@ -9137,12 +9137,70 @@ class GalleryPage(QWidget):
         except (OSError, KeyError, ValueError, TypeError):
             size_text = "未知大小"
         source_text = "独立 Base64 缓存"
+        compress_line = self._format_compress_info(record)
         self.preview_info.setText(
             f"{self.viewer.source.width()} × {self.viewer.source.height()} px  ·  {size_text}  ·  "
             f"{record.get('display_type') or MODE_NAMES.get(record.get('type'), record.get('type', ''))}  ·  "
             f"{record.get('line_count', len(record.get('lines', [])))} 行  ·  {source_text}\n"
+            f"接口发送：{compress_line}\n"
             f"Ctrl + 鼠标滚轮可缩放；放大后可拖动滚动条查看"
         )
+
+    @staticmethod
+    def _format_byte_size(num_bytes: Any) -> str:
+        try:
+            size = int(num_bytes)
+        except (TypeError, ValueError):
+            return "未知大小"
+        if size < 0:
+            return "未知大小"
+        if size < 1024:
+            return f"{size} B"
+        if size < 1024 * 1024:
+            return f"{size / 1024:.1f} KB"
+        return f"{size / 1024 / 1024:.2f} MB"
+
+    @classmethod
+    def _format_compress_info(cls, record: dict[str, Any]) -> str:
+        info = record.get("compress_info") or record.get("upload_info")
+        if not isinstance(info, dict) or not info:
+            return "旧记录未统计"
+        orig_bytes = info.get("original_bytes", info.get("original_size"))
+        if orig_bytes is None:
+            return "旧记录未统计"
+        orig_text = cls._format_byte_size(orig_bytes)
+        if not info.get("compressed", False):
+            return f"原图直传（{orig_text}）"
+        sent_bytes = info.get("compressed_bytes", info.get("sent_bytes", info.get("compressed_size")))
+        sent_text = cls._format_byte_size(sent_bytes)
+        details: list[str] = []
+        ratio_text = info.get("ratio_text")
+        if ratio_text:
+            details.append(str(ratio_text))
+        else:
+            try:
+                orig_val = int(orig_bytes)
+                sent_val = int(sent_bytes)
+                if orig_val > 0 and sent_val >= 0:
+                    details.append(f"压缩至 {sent_val / orig_val * 100:.1f}%")
+            except (TypeError, ValueError):
+                pass
+        quality = info.get("quality")
+        if quality is not None:
+            details.append(f"画质 {quality}")
+        details.append("灰度" if info.get("grayscale", False) else "彩色")
+        if info.get("resized", False):
+            orig_dims = info.get("original_dimensions") or info.get("orig_dimensions")
+            sent_dims = info.get("compressed_dimensions") or info.get("sent_dimensions")
+            if (
+                isinstance(orig_dims, (list, tuple)) and len(orig_dims) == 2
+                and isinstance(sent_dims, (list, tuple)) and len(sent_dims) == 2
+            ):
+                details.append(f"尺寸 {orig_dims[0]}×{orig_dims[1]}→{sent_dims[0]}×{sent_dims[1]}")
+            else:
+                details.append("已缩放尺寸")
+        detail_str = "、".join(details)
+        return f"{orig_text} → {sent_text}（{detail_str}）"
 
     def _show_fit(self) -> None:
         self.viewer.show_fit()
@@ -9927,6 +9985,15 @@ class SettingsDialog(QDialog):
             "同分类按 X 从大到小排序时，A 组临时使用 x + 系数 × height 参与排序（不改动原坐标），便于 A 组排在 C 组前面"
         )
         form.addRow("A 组排序 X 偏移（×height）", self.a_sort_x_height_factor)
+        self.grayscale_compress = QCheckBox("启用（超限压缩时先转为黑白灰度图）")
+        self.grayscale_compress.setChecked(
+            bool(repository.get("grayscale_compress", False))
+        )
+        self.grayscale_compress.setToolTip(
+            "当图片体积或像素超过接口限制需要压缩发送时，先转为黑白灰度图再压缩，"
+            "以便在相同体积上限下保留更高的文字清晰度；仅作用于临时发送图片，不会修改原图或本地图库缓存"
+        )
+        form.addRow("超限压缩时转为灰度图", self.grayscale_compress)
         app_section.add_layout(form)
         limit_section = CollapsibleSection("每日识别限制", expanded=True)
         layout.addWidget(limit_section)
@@ -10021,6 +10088,7 @@ class SettingsDialog(QDialog):
         self.repository.set("swap_bc_max_chars", self.swap_bc_max_chars.value())
         self.repository.set("c_below_b_prefixes", self.c_below_b_prefixes.text().strip())
         self.repository.set("a_sort_x_height_factor", round(self.a_sort_x_height_factor.value(), 2))
+        self.repository.set("grayscale_compress", self.grayscale_compress.isChecked())
         if getattr(self, "daily_limit_unlocked", False):
             limits = self.repository.get("daily_ocr_limits", {}) or {}
             limits = dict(limits) if isinstance(limits, dict) else {}
@@ -10317,11 +10385,14 @@ class MainWindow(QMainWindow):
         status_layout.setContentsMargins(16, 9, 10, 9)
         self.status_dot = QLabel("●")
         self.status_dot.setStyleSheet("color:#3B82F6;")
+        self._raw_status_text = "就绪"
         self.status_text = QLabel("就绪")
+        self.status_text.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         self.status_text.setStyleSheet("color:#6F747C;font-size:12px;")
         status_layout.addWidget(self.status_dot)
-        status_layout.addWidget(self.status_text)
-        status_layout.addStretch()
+        status_layout.addWidget(self.status_text, 1)
         sidebar_layout.addWidget(self.status_frame)
         body.addWidget(sidebar)
         body.addWidget(self.stack, 1)
@@ -10438,6 +10509,7 @@ class MainWindow(QMainWindow):
         self.status_text.setStyleSheet(
             f"color:#6F747C;font-size:{status_font_size}px;"
         )
+        self._refresh_status_text()
         toast_width = min(
             max(320, round(380 * ui_scale)), max(320, self.width() - 40)
         )
@@ -10471,6 +10543,27 @@ class MainWindow(QMainWindow):
         if callable(refresh):
             refresh()
 
+    def _refresh_status_text(self) -> None:
+        text = str(getattr(self, "_raw_status_text", "就绪") or "就绪")
+        self.status_frame.setToolTip(text)
+        self.status_text.setToolTip(text)
+        available = self.status_text.width()
+        if available <= 10:
+            margins = self.status_layout.contentsMargins()
+            available = max(
+                40,
+                self.sidebar.width()
+                - margins.left()
+                - margins.right()
+                - self.status_dot.sizeHint().width()
+                - self.status_layout.spacing()
+                - 4,
+            )
+        elided = self.status_text.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideMiddle, available
+        )
+        self.status_text.setText(elided)
+
     def set_status(self, state: str, text: str) -> None:
         colors = {
             "running": ("#F59E0B", "#FFF7E8"),
@@ -10484,7 +10577,8 @@ class MainWindow(QMainWindow):
         self.status_text.setStyleSheet(
             f"color:{foreground};font-size:{status_font_size}px;"
         )
-        self.status_text.setText(text)
+        self._raw_status_text = text
+        self._refresh_status_text()
 
     def parse_history_record(
         self, text: str, source_name: str, source_results: list[dict[str, Any]]
